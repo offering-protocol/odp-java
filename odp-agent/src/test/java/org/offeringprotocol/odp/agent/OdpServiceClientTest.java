@@ -9,6 +9,7 @@ import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -67,6 +68,35 @@ class OdpServiceClientTest {
         assertEquals(List.of(new ServiceDocument.EnrollmentProtocol("aep")), protocols.enrollment());
         assertEquals(List.of(new ServiceDocument.TrustProtocol("tap")), protocols.trust());
         assertEquals(1, protocols.payments().size());
+    }
+
+    @Test
+    void keepsServiceInspectionLocalToEachClient() {
+        URI service = URI.create("https://plants.example");
+        String document = """
+                {"odp_version":"1.0","name":"%s","description":"Plants for agents.",
+                "language":"en","localizations":["en"],"operations":[
+                {"authentication":"not-required","name":"get-offering"},
+                {"authentication":"not-required","name":"list-offerings"}],
+                "http":{"endpoint_base":"/odp"}}
+                """;
+        List<URI> firstRequests = new ArrayList<>();
+        List<URI> secondRequests = new ArrayList<>();
+        OdpServiceClient first = OdpServiceClient.create(service, request -> {
+            firstRequests.add(request.uri());
+            return response(request, document.formatted("First catalog"));
+        });
+        OdpServiceClient second = OdpServiceClient.create(service, request -> {
+            secondRequests.add(request.uri());
+            return response(request, document.formatted("Second catalog"));
+        });
+
+        assertEquals("First catalog", first.inspection().document().name());
+        assertEquals("Second catalog", second.inspection().document().name());
+        assertEquals("First catalog", first.inspection().document().name());
+        URI serviceDocument = service.resolve("/.well-known/odp");
+        assertEquals(List.of(serviceDocument), firstRequests);
+        assertEquals(List.of(serviceDocument), secondRequests);
     }
 
     private static HttpResponse<byte[]> response(HttpRequest request, String body) {
