@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,6 +19,36 @@ class SupportingResourceTest {
     private static final String SCHEMA_TYPE = "application/schema+json";
     private static final String SCHEMA =
             "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\"}";
+
+    @Test
+    void leavesSupportingResponseCachingToTheTransport() {
+        List<HttpRequest> requests = new ArrayList<>();
+        SupportingJsonClient subject = client(request -> {
+            requests.add(request);
+            return Responses.of(
+                    request,
+                    200,
+                    "{\"title\":\"Schema " + requests.size() + "\"}",
+                    Map.of(
+                            "Content-Type", List.of(SCHEMA_TYPE),
+                            "Cache-Control", List.of("max-age=600"),
+                            "ETag", List.of("\"fixture\"")));
+        });
+
+        assertEquals(
+                "Schema 1",
+                subject.get(ROOT, SCHEMA_TYPE, Set.of(SCHEMA_TYPE), 1024, 16)
+                        .get("title")
+                        .asString());
+        assertEquals(
+                "Schema 2",
+                subject.get(ROOT, SCHEMA_TYPE, Set.of(SCHEMA_TYPE), 1024, 16)
+                        .get("title")
+                        .asString());
+        assertEquals(
+                List.of(ROOT, ROOT), requests.stream().map(HttpRequest::uri).toList());
+        assertTrue(requests.get(1).headers().firstValue("If-None-Match").isEmpty());
+    }
 
     @Test
     void refusesASupportingUrlThatIsNotHttps() {
