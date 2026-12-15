@@ -8,12 +8,14 @@ import java.util.concurrent.Flow;
 
 final class BoundedBodySubscriber implements HttpResponse.BodySubscriber<byte[]> {
     private final HttpResponse.BodySubscriber<byte[]> delegate = HttpResponse.BodySubscribers.ofByteArray();
+    private final HttpResponse.ResponseInfo info;
     private final int maximumBytes;
     private Flow.Subscription subscription;
     private int received;
     private boolean finished;
 
-    BoundedBodySubscriber(int maximumBytes) {
+    BoundedBodySubscriber(HttpResponse.ResponseInfo info, int maximumBytes) {
+        this.info = info;
         this.maximumBytes = maximumBytes;
     }
 
@@ -26,6 +28,15 @@ final class BoundedBodySubscriber implements HttpResponse.BodySubscriber<byte[]>
     public void onSubscribe(Flow.Subscription value) {
         subscription = value;
         delegate.onSubscribe(value);
+        if (info.headers().firstValueAsLong("Content-Length").orElse(-1) > maximumBytes) reject();
+    }
+
+    private void reject() {
+        subscription.cancel();
+        onError(
+                info.statusCode() >= java.net.HttpURLConnection.HTTP_BAD_REQUEST
+                        ? DirectoryClient.oversizedFailure(info.statusCode(), info.headers())
+                        : new org.offeringprotocol.odp.core.OdpResponseLimitException(DirectoryClient.LIMIT_MESSAGE));
     }
 
     @Override
@@ -33,8 +44,7 @@ final class BoundedBodySubscriber implements HttpResponse.BodySubscriber<byte[]>
         if (finished) return;
         for (ByteBuffer buffer : buffers) {
             if (buffer.remaining() > maximumBytes - received) {
-                subscription.cancel();
-                onError(new IllegalStateException("Directory response exceeds its byte limit"));
+                reject();
                 return;
             }
             received += buffer.remaining();

@@ -54,6 +54,12 @@ final class ReadRetry {
             }
             HttpResponse<byte[]> response = transport.send(request, maximumBytes);
             int status = response.statusCode();
+            if (status >= java.net.HttpURLConnection.HTTP_BAD_REQUEST
+                    && (response.headers().firstValueAsLong("Content-Length").orElse(-1)
+                                    > OdpRequestException.MAXIMUM_PROBLEM_BYTES
+                            || response.body().length > OdpRequestException.MAXIMUM_PROBLEM_BYTES)) {
+                throw OdpRequestException.oversized(status, response.headers());
+            }
             if ((status != 429 && status != 503) || retries == 3) {
                 return response;
             }

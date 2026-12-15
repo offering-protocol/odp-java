@@ -58,6 +58,13 @@ class OfferingDetailsTest {
             """;
 
     @Test
+    void oversizedAttributeSchemaRetainsItsFailureCode() {
+        var details = fixture(OFFERING, "x".repeat(262_145)).client().getOfferingDetails("gpu", "en");
+        assertEquals("RESPONSE_LIMIT_EXCEEDED", details.issues().get(0).code());
+        assertNull(details.offering().attributes());
+    }
+
+    @Test
     void resolvesOfferingSchemaAndNormalizesActions() {
         Fixture fixture = fixture(OFFERING, ROOT_SCHEMA);
 

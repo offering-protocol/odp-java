@@ -32,7 +32,7 @@ class BoundedBodySubscriberTest {
             HttpClient client = HttpClient.newBuilder()
                     .followRedirects(HttpClient.Redirect.NEVER)
                     .build();
-            for (int status : new int[] {200, 400, 302}) {
+            for (int status : new int[] {401, 402, 429, 200, 400, 302}) {
                 int limit = status == 200 ? 524_288 : 16_384;
                 for (String mode : new String[] {"fixed", "chunked"}) {
                     String base = "http://127.0.0.1:" + server.getAddress().getPort() + "/" + status + "/";
@@ -47,7 +47,17 @@ class BoundedBodySubscriberTest {
                     HttpRequest rejected = HttpRequest.newBuilder(URI.create(base + (limit + 1) + "/" + mode))
                             .timeout(Duration.ofSeconds(5))
                             .build();
-                    assertThrows(IOException.class, () -> client.send(rejected, DirectoryClient.boundedBodyHandler()));
+                    var directory = Stub.script(request -> client.send(rejected, DirectoryClient.boundedBodyHandler()))
+                            .client();
+                    if (status >= 400) {
+                        var failure = assertThrows(
+                                DirectoryRequestException.class, () -> directory.suggestServices("gpu", null));
+                        assertEquals(status, failure.status());
+                    } else {
+                        assertThrows(
+                                org.offeringprotocol.odp.core.OdpResponseLimitException.class,
+                                () -> directory.suggestServices("gpu", null));
+                    }
                 }
             }
         } finally {

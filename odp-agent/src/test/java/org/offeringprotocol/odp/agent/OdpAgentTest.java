@@ -12,8 +12,10 @@ import java.net.http.HttpResponse;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.offeringprotocol.odp.core.SearchRequests;
 import org.offeringprotocol.odp.directory.DirectoryClient;
 import org.offeringprotocol.odp.directory.DirectoryEnvironment;
+import org.offeringprotocol.odp.directory.DirectoryModels;
 
 class OdpAgentTest {
     private static final String DIRECTORY_RESULTS = """
@@ -103,6 +105,169 @@ class OdpAgentTest {
     void requiresADirectoryAndAFactory() {
         assertThrows(NullPointerException.class, () -> new OdpAgent(null));
         assertThrows(NullPointerException.class, () -> new OdpAgent(directory(), null));
+    }
+
+    private static final DirectoryModels.SearchRequest SERVICES = new DirectoryModels.SearchRequest("plants", null, 2);
+    private static final SearchRequests.Offerings SEARCH =
+            new SearchRequests.Offerings("1.0", "gpu", null, null, null, null, List.of("kind"), 1);
+
+    @Test
+    void keepsTypedCountsOnTheInitialPageAndStopsAtTheItemCap() {
+        var agent = new OdpAgent(directory(), origin -> {
+            boolean fast = origin.contains("fast");
+            String type = fast ? "string" : "boolean";
+            String document = refiningDocument(type);
+            return OdpServiceClient.create(URI.create(origin), request -> {
+                String path = request.uri().getRawPath();
+                if (path.equals("/.well-known/odp")) return Responses.ok(request, document);
+                if (path.equals("/odp/offerings/search")) {
+                    assertEquals("POST", request.method());
+                    return Responses.ok(request, fast ? """
+                        {"odp_version":"1.0","items":[{"id":"one","name":"One"}],"next":"/opaque?token=A%2FB","refinements":[{"filter_id":"kind","values":[{"value":"red","count":17}]}]}
+                        """ : """
+                        {"odp_version":"1.0","items":[],"refinements":[{"filter_id":"kind","values":[{"value":true,"count":9,"count_relation":"lower_bound"}]}]}
+                        """);
+                }
+                assertEquals("GET", request.method());
+                assertEquals("/opaque", path);
+                assertEquals("token=A%2FB", request.uri().getRawQuery());
+                return Responses.ok(request, """
+                        {"odp_version":"1.0","items":[{"id":"two","name":"Two"}],"next":"/unexpected"}
+                        """);
+            });
+        });
+        var results = agent.searchOfferingResults(SERVICES, SEARCH, 2);
+        assertEquals(2, results.size());
+        var first = results.get(0);
+        var second = results.get(1);
+        assertTrue(first.issues().isEmpty(), first.issues().toString());
+        assertTrue(second.issues().isEmpty(), second.issues().toString());
+        assertEquals("https://fast.example", first.service().serviceOrigin());
+        assertEquals("https://slow.example", second.service().serviceOrigin());
+        assertEquals(2, first.offerings().size());
+        assertEquals("two", first.offerings().get(1).id());
+        assertTrue(second.offerings().isEmpty());
+        assertEquals(1, first.refinements().size());
+        assertEquals(1, second.refinements().size());
+        var red = first.refinements().get(0).values().get(0);
+        var available = second.refinements().get(0).values().get(0);
+        assertEquals("red", red.value().asString());
+        assertEquals(17, red.count());
+        assertTrue(available.value().asBoolean(false));
+        assertEquals(9, available.count());
+        assertEquals("lower_bound", available.countRelation());
+    }
+
+    @Test
+    void separatesAnEmptySearchFromAnIncompatibleService() {
+        var agent = new OdpAgent(
+                directory(),
+                origin -> origin.contains("slow")
+                        ? service(origin, SEARCHING_DOCUMENT)
+                        : OdpServiceClient.create(
+                                URI.create(origin),
+                                request -> Responses.ok(
+                                        request,
+                                        request.uri().getPath().equals("/.well-known/odp")
+                                                ? refiningDocument("string")
+                                                : """
+                        {"odp_version":"1.0","items":[]}
+                        """)));
+        var results = agent.searchOfferingResults(SERVICES, SEARCH, 1);
+        assertTrue(results.get(0).issues().isEmpty());
+        assertTrue(results.get(0).offerings().isEmpty());
+        assertTrue(results.get(0).refinements().isEmpty());
+        assertEquals("https://slow.example", results.get(1).service().serviceOrigin());
+        assertEquals(1, results.get(1).issues().size());
+        assertThrows(IllegalArgumentException.class, () -> agent.searchOfferingResults(SERVICES, SEARCH, 0));
+        assertThrows(IllegalArgumentException.class, () -> agent.searchOfferingResults(SERVICES, SEARCH, 101));
+    }
+
+    private static String refiningDocument(String type) {
+        return SEARCHING_DOCUMENT.replace("\"http\"", """
+                        "search_capabilities":{"filters":{"inline":[{"id":"kind","title":"Kind","description":"Category","type":"%s","operators":["eq"],"refinable":true}]}},"http"
+                        """.formatted(type));
+    }
+
+    @Test
+    void keepsInitialCountsWhenAContinuationFails() {
+        var agent = new OdpAgent(
+                directory(),
+                origin -> OdpServiceClient.create(URI.create(origin), request -> {
+                    if (request.uri().getPath().equals("/.well-known/odp"))
+                        return Responses.ok(request, refiningDocument("string"));
+                    if (request.uri().getPath().equals("/next") && origin.contains("slow"))
+                        return Responses.of(request, 402, "", Map.of());
+                    return Responses.ok(request, """
+                        {"odp_version":"1.0","items":[{"id":"one","name":"One"}],"next":"/next","refinements":[{"filter_id":"kind","values":[{"value":"red","count":17}]}]}
+                        """);
+                }));
+        var results = agent.searchOfferingResults(SERVICES, SEARCH, 2);
+        for (var result : results) {
+            assertEquals(1, result.offerings().size());
+            assertEquals(1, result.refinements().size());
+            assertEquals(17, result.refinements().get(0).values().get(0).count());
+            assertEquals(1, result.issues().size());
+        }
+        assertEquals(402, results.get(1).issues().get(0).responseFailure().status());
+    }
+
+    @Test
+    void exposesSizeFailuresOnBothAggregatePaths() {
+        for (boolean inspection : new boolean[] {true, false}) {
+            var agent = new OdpAgent(
+                    directory(),
+                    origin -> OdpServiceClient.create(
+                            URI.create(origin),
+                            request -> Responses.ok(
+                                    request,
+                                    !inspection && request.uri().getPath().equals("/.well-known/odp")
+                                            ? refiningDocument("string")
+                                            : "x".repeat(524_289))));
+            var issue = assertInstanceOf(
+                    OdpAgent.IssueEvent.class,
+                    agent.searchOfferings("gpu", 2, 1).get(0));
+            assertEquals("RESPONSE_LIMIT_EXCEEDED", issue.code());
+            var result = agent.searchOfferingResults(SERVICES, SEARCH, 1).get(0);
+            assertEquals("RESPONSE_LIMIT_EXCEEDED", result.issues().get(0).code());
+            assertTrue(result.offerings().isEmpty());
+        }
+    }
+
+    @Test
+    void retainsOversizedCapabilityFailureWhenSearchCannotBeValidated() {
+        var agent = new OdpAgent(
+                directory(),
+                origin -> OdpServiceClient.create(
+                        URI.create(origin),
+                        request -> Responses.ok(
+                                request,
+                                request.uri().getPath().equals("/.well-known/odp")
+                                        ? SEARCHING_DOCUMENT.replace(
+                                                "\"http\"",
+                                                "\"search_capabilities\":{\"filters\":{\"linked\":{\"href\":\"/filters\"}}},\"http\"")
+                                        : "x".repeat(524_289))));
+        var result = agent.searchOfferingResults(SERVICES, SEARCH, 1).get(0);
+        assertEquals("RESPONSE_LIMIT_EXCEEDED", result.issues().get(0).code());
+        assertTrue(result.offerings().isEmpty());
+    }
+
+    @Test
+    void interruptedDiscoveryStopsBeforeTheNextService() {
+        var visited = new java.util.ArrayList<String>();
+        var agent = new OdpAgent(directory(), origin -> {
+            visited.add(origin);
+            return OdpServiceClient.create(URI.create(origin), request -> {
+                throw new InterruptedException("cancelled");
+            });
+        });
+        try {
+            assertThrows(IllegalStateException.class, () -> agent.searchOfferingResults(SERVICES, SEARCH, 2));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertEquals(List.of("https://fast.example"), visited);
     }
 
     private static DirectoryClient directory() {

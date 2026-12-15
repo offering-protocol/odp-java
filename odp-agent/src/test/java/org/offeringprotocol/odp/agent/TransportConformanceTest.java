@@ -177,10 +177,11 @@ class TransportConformanceTest {
     void refusesAProblemPastItsOwnByteLimit() {
         String problem = "{\"code\":\"NOT_FOUND\",\"status\":404,\"title\":\"Absent\",\"x_pad\":\"" + "t".repeat(20_000)
                 + "\",\"type\":\"https://offeringprotocol.org/problems/not-found\"}";
-        IllegalStateException failure = assertThrows(
-                IllegalStateException.class,
+        OdpRequestException failure = assertThrows(
+                OdpRequestException.class,
                 () -> failing(404, problem, Responses.PROBLEM).listOfferings(null, null, null));
-        assertEquals("ODP response exceeds its byte limit", failure.getMessage());
+        assertEquals(404, failure.status());
+        assertNull(failure.problem());
     }
 
     @Test

@@ -37,7 +37,6 @@ public final class OdpServiceClient {
     private static final int MAXIMUM_DOCUMENT_DEPTH = 8;
     private static final int MAXIMUM_RESOURCE_BYTES = 524_288;
     private static final int MAXIMUM_RESOURCE_DEPTH = 16;
-    private static final int MAXIMUM_PROBLEM_BYTES = 16_384;
     private static final int MAXIMUM_REDIRECTS = 5;
     private static final String GET = "GET";
     private static final String MEDIA_TYPE = "application/odp+json";
@@ -129,18 +128,11 @@ public final class OdpServiceClient {
                 if (!collectionId.equals(collection.id()))
                     throw new IllegalArgumentException("Collection identity does not match request");
                 collectionCapabilities = OdpJson.parseTree(json).get("search_capabilities");
-            } catch (OdpRequestException exception) {
-                collectionIssues.add(new SearchCapabilityResult.Issue(
-                        "collection",
-                        "capabilities",
-                        collectionId,
-                        exception.getMessage(),
-                        SearchCapabilityResult.HttpFailure.from(exception)));
-            } catch (IllegalArgumentException | IllegalStateException exception) {
+            } catch (IllegalArgumentException | IllegalStateException | OdpRequestException exception) {
                 if (Thread.currentThread().isInterrupted())
                     throw new IllegalStateException("Capability resolution interrupted", exception);
-                collectionIssues.add(new SearchCapabilityResult.Issue(
-                        "collection", "capabilities", collectionId, exception.getMessage()));
+                collectionIssues.add(
+                        SearchCapabilityResult.Issue.failure("collection", "capabilities", collectionId, exception));
             }
         }
         SearchCapabilityResult result = new SearchCapabilityResolver(
@@ -215,7 +207,16 @@ public final class OdpServiceClient {
     public OfferingSearchDetails searchOfferingsDetails(
             SearchRequests.Offerings search, String representation, String language) {
         OdpJson.parseOfferingSearchRequest(OdpJson.write(search));
+        return searchOfferingsDetails(search, representation, language, new ArrayList<>());
+    }
+
+    OfferingSearchDetails searchOfferingsDetails(
+            SearchRequests.Offerings search,
+            String representation,
+            String language,
+            List<SearchCapabilityResult.Issue> issues) {
         SearchCapabilityResult capabilities = resolveSearchCapabilities(search.collectionId(), language);
+        issues.addAll(capabilities.issues());
         capabilities.catalog().validateRequest(search);
         String selected = requireRepresentation(representation);
         String json =
@@ -225,7 +226,6 @@ public final class OdpServiceClient {
         OdpJsonNode groups = document.remove(REFINEMENTS_FIELD);
         OfferingPage page = parseAgentOfferingSearchResponse(document.toString());
         page.items().forEach(item -> requireOffering(item, selected, true));
-        List<SearchCapabilityResult.Issue> issues = new ArrayList<>(capabilities.issues());
         List<org.offeringprotocol.odp.core.SearchCatalog.ResolvedRefinement> resolved = new ArrayList<>();
         List<OfferingPage.RefinementGroup> accepted = new ArrayList<>();
         if (groups != null) {
@@ -317,11 +317,18 @@ public final class OdpServiceClient {
                             "Offering attributes do not match their Attribute Schema",
                             null));
                 }
-            } catch (IllegalArgumentException | IllegalStateException exception) {
+            } catch (IllegalArgumentException | IllegalStateException | OdpRequestException exception) {
                 if (Thread.currentThread().isInterrupted())
                     throw new IllegalStateException("Offering resolution interrupted", exception);
                 safeOffering = withoutAttributes(offering);
-                issues.add(new OfferingIssue(OfferingIssue.Scope.ATTRIBUTE_SCHEMA, exception.getMessage(), null));
+                issues.add(new OfferingIssue(
+                        OfferingIssue.Scope.ATTRIBUTE_SCHEMA,
+                        exception.getMessage(),
+                        null,
+                        exception instanceof OdpResponseLimitException limit ? limit.code() : null,
+                        exception instanceof OdpRequestException http
+                                ? SearchCapabilityResult.HttpFailure.from(http)
+                                : null));
             }
         }
         return new OfferingDetails(safeOffering, attributeSchema, normalized.actions(), issues);
@@ -523,7 +530,7 @@ public final class OdpServiceClient {
                 current = next;
             } else {
                 boolean failure = status < 200 || status > 299;
-                int limit = failure ? MAXIMUM_PROBLEM_BYTES : maximumBytes;
+                int limit = failure ? OdpRequestException.MAXIMUM_PROBLEM_BYTES : maximumBytes;
                 // ERR-20: a declared length past the limit is refused before the body is read, and
                 // what did arrive is measured before it is decoded.
                 requireDeclaredLength(response, limit);
