@@ -43,6 +43,32 @@ class ApacheTransportTest {
     }
 
     @Test
+    void oversizedFailuresKeepStatusWithoutReplay() {
+        for (int status : new int[] {401, 402, 429}) {
+            for (boolean chunked : new boolean[] {true, false}) {
+                for (int size : new int[] {16_384, 16_385}) {
+                    var attempts = new AtomicInteger();
+                    var route = server.createContext("/.well-known/odp", exchange -> {
+                        attempts.incrementAndGet();
+                        exchange.getResponseHeaders().add("Retry-After", size > 16_384 ? "0" : "60");
+                        exchange.sendResponseHeaders(status, chunked ? 0 : size);
+                        try (var output = exchange.getResponseBody()) {
+                            output.write(new byte[size]);
+                        }
+                    });
+                    var failure =
+                            assertThrows(OdpRequestException.class, () -> OdpServiceClient.create(origin, transport));
+                    assertEquals(status, failure.status());
+                    assertTrue(failure.headers().firstValue("Retry-After").isPresent());
+                    assertNull(failure.problem());
+                    assertEquals(1, attempts.get());
+                    server.removeContext(route);
+                }
+            }
+        }
+    }
+
+    @Test
     void clientPreservesStreamingLimitError() {
         server.createContext("/.well-known/odp", exchange -> {
             exchange.sendResponseHeaders(200, 100_000);
@@ -85,6 +111,156 @@ class ApacheTransportTest {
         assertEquals(2, attempts.get());
         assertEquals(bodies.get(0), bodies.get(1));
         assertTrue(bodies.get(0).contains("plants"));
+    }
+
+    @Test
+    void retainsRepeatedDirectivesAndValidators() throws Exception {
+        for (int status : List.of(200, 304)) {
+            for (String restriction : List.of("private", "no-store")) {
+                for (var fields : List.of(List.of(restriction, "max-age=600"), List.of("max-age=600", restriction))) {
+                    var route = server.createContext("/headers", exchange -> {
+                        fields.forEach(field -> exchange.getResponseHeaders().add("Cache-Control", field));
+                        exchange.getResponseHeaders().add("Vary", "X-Account");
+                        exchange.getResponseHeaders().add("ETag", "\"other\"");
+                        exchange.sendResponseHeaders(status, -1);
+                        exchange.close();
+                    });
+                    var response = transport.send(request("/headers"));
+                    assertEquals(status, response.statusCode());
+                    assertEquals(fields, response.headers().allValues("Cache-Control"));
+                    assertEquals(List.of("X-Account"), response.headers().allValues("Vary"));
+                    assertEquals(List.of("\"other\""), response.headers().allValues("ETag"));
+                    server.removeContext(route);
+                }
+            }
+        }
+    }
+
+    @Test
+    void startsEverySearchAtItsSourceAndPreservesRedirectMethods() {
+        server.createContext("/.well-known/odp", exchange -> {
+            var bytes = Responses.SERVICE_DOCUMENT.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", Responses.ODP);
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(bytes);
+            }
+        });
+        var client = OdpServiceClient.create(origin, transport);
+        var search = new org.offeringprotocol.odp.core.SearchRequests.Offerings(
+                "1.0", "gpu", null, null, null, null, null, null);
+        var methods = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        server.createContext("/target", exchange -> {
+            methods.add(exchange.getRequestMethod() + ":"
+                    + exchange.getRequestBody().readAllBytes().length + ":"
+                    + exchange.getRequestHeaders().getFirst("If-None-Match"));
+            var bytes = ("{\"odp_version\":\"1.0\",\"items\":[{\"id\":\""
+                            + exchange.getRequestURI().getQuery() + "\",\"name\":\"Item\"}]}")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", Responses.ODP);
+            exchange.getResponseHeaders().add("Cache-Control", "max-age=600");
+            exchange.getResponseHeaders().add("ETag", "\"target\"");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(bytes);
+            }
+        });
+        for (int status : List.of(301, 302, 303, 307, 308)) {
+            var sources = new AtomicInteger();
+            var length = new AtomicInteger();
+            var route = server.createContext("/odp/offerings/search", exchange -> {
+                length.set(exchange.getRequestBody().readAllBytes().length);
+                exchange.getResponseHeaders()
+                        .add("Location", sources.incrementAndGet() == 1 ? "/target?a" : "/target?b");
+                exchange.sendResponseHeaders(status, -1);
+                exchange.close();
+            });
+            methods.clear();
+            for (String id : List.of("a", "b"))
+                assertEquals(
+                        id,
+                        client.searchOfferings(search, "terse", null)
+                                .items()
+                                .get(0)
+                                .id());
+            assertTrue(length.get() > 0);
+            String expected = status == 307 || status == 308 ? "POST:" + length.get() + ":null" : "GET:0:null";
+            assertEquals(List.of(expected, expected), methods);
+            server.removeContext(route);
+        }
+        var calls = new AtomicInteger();
+        server.createContext("/odp/offerings/search", exchange -> {
+            calls.incrementAndGet();
+            exchange.getResponseHeaders().add("Cache-Control", "s-maxage=600");
+            exchange.getResponseHeaders().add("Content-Type", Responses.ODP);
+            exchange.sendResponseHeaders(200, 0);
+            try (var output = exchange.getResponseBody()) {
+                output.write("{\"odp_version\":\"1.0\",\"items\":[]}".getBytes(StandardCharsets.UTF_8));
+            }
+        });
+        client.searchOfferings(search, "terse", null);
+        client.searchOfferings(search, "terse", null);
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void concurrentInspectionsKeepTheirOwnSnapshots() throws Exception {
+        var entered = new CountDownLatch(2);
+        var sends = new AtomicInteger();
+        server.createContext("/.well-known/odp", exchange -> {
+            sends.incrementAndGet();
+            String account = exchange.getRequestHeaders().getFirst("X-Account");
+            var bytes =
+                    Responses.SERVICE_DOCUMENT.replace("Plant Store", account).getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", Responses.ODP);
+            exchange.getResponseHeaders().add("Cache-Control", "private");
+            exchange.getResponseHeaders().add("Cache-Control", "max-age=600");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(bytes);
+            }
+        });
+        var workers = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var results = List.of("first", "second").stream()
+                    .map(account -> workers.submit(() -> OdpServiceClient.create(origin, request -> {
+                        entered.countDown();
+                        if (!entered.await(5, TimeUnit.SECONDS))
+                            throw new AssertionError("Inspections did not overlap");
+                        return transport.send(HttpRequest.newBuilder(request, (name, value) -> true)
+                                .header("X-Account", account)
+                                .build());
+                    })))
+                    .toList();
+            var first = results.get(0).get(10, TimeUnit.SECONDS);
+            var second = results.get(1).get(10, TimeUnit.SECONDS);
+            assertEquals("first", first.inspection().document().name());
+            assertEquals("second", second.inspection().document().name());
+            assertSame(first.inspection(), first.inspection());
+            assertEquals(2, sends.get());
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void distinguishesMalformedDocumentsFromAnInterruptedRead() {
+        var route = server.createContext("/.well-known/odp", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", Responses.ODP);
+            exchange.sendResponseHeaders(200, 1);
+            try (var output = exchange.getResponseBody()) {
+                output.write('{');
+            }
+        });
+        assertThrows(IllegalArgumentException.class, () -> OdpServiceClient.create(origin, transport));
+        server.removeContext(route);
+        server.createContext("/.well-known/odp", exchange -> {
+            exchange.sendResponseHeaders(200, 100);
+            exchange.getResponseBody().write('{');
+            exchange.close();
+        });
+        var failure = assertThrows(IllegalStateException.class, () -> OdpServiceClient.create(origin, transport));
+        assertInstanceOf(IOException.class, failure.getCause());
     }
 
     @Test
@@ -150,6 +326,13 @@ class ApacheTransportTest {
                 }
             });
             int limit = path.equals("/error") || path.equals("/redirect") ? 30_000 : 64;
+            if (path.equals("/error")) {
+                assertEquals(
+                        400,
+                        assertThrows(OdpRequestException.class, () -> transport.send(request(path), limit))
+                                .status());
+                continue;
+            }
             OdpResponseLimitException error =
                     assertThrows(OdpResponseLimitException.class, () -> transport.send(request(path), limit));
             assertTrue(error.getMessage().contains("byte limit"));

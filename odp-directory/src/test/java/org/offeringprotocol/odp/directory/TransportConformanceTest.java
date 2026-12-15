@@ -166,9 +166,9 @@ class TransportConformanceTest {
         DirectoryClient failing =
                 Stub.always(500, "e".repeat(16_385), "application/problem+json").client();
         assertEquals(
-                "Directory response exceeds its byte limit",
-                assertThrows(IllegalStateException.class, () -> failing.suggestServices("pl", null))
-                        .getMessage());
+                500,
+                assertThrows(DirectoryRequestException.class, () -> failing.suggestServices("pl", null))
+                        .status());
     }
 
     /** A declared length past the limit is refused before the body is decoded at all. */

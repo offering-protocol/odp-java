@@ -238,8 +238,9 @@ Non-success HTTP responses throw `DirectoryRequestException`, which preserves th
 response headers. Its message describes the request that failed; it quotes the response only when
 that response is a JSON error document, and then only its `detail`, `title`, or `message` member,
 flattened and truncated so an error body cannot forge a log line. Invalid arguments and malformed
-successful responses use `IllegalArgumentException`; transport, interruption, redirect, and
-response-boundary failures use `IllegalStateException`.
+successful responses use `IllegalArgumentException`. Oversized successful responses throw
+`OdpResponseLimitException`. Oversized HTTP errors retain their status and headers without
+quoting the body. Transport, interruption and redirect failures use `IllegalStateException`.
 
 ## Related documentation
 

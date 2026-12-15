@@ -57,7 +57,6 @@ import org.offeringprotocol.odp.core.OdpResponseLimitException;
 
 final class ApacheTransport implements OdpTransport {
     private static final int MAXIMUM_BYTES = 1_048_576;
-    private static final int MAXIMUM_PROBLEM_BYTES = 16_384;
     private static final CloseableHttpClient CLIENT = createClient(null);
     private static final ScheduledThreadPoolExecutor DEADLINES = createDeadlines();
     private final boolean allowLocalNetwork;
@@ -257,26 +256,31 @@ final class ApacheTransport implements OdpTransport {
     private static HttpResponse<byte[]> read(HttpRequest request, ClassicHttpResponse response, int maximumBytes)
             throws IOException {
         int status = response.getCode();
-        int limit = status >= 200 && status < 300 ? maximumBytes : Math.min(maximumBytes, MAXIMUM_PROBLEM_BYTES);
-        var entity = response.getEntity(); // NOPMD CloseResource - response handler owns closure after cancellation on
-        // failure.
-        byte[] bytes = new byte[0];
-        if (entity != null) {
-            if (entity.getContentLength() > limit) {
-                throw new OdpResponseLimitException("ODP response exceeds its byte limit");
-            }
-            // The entity stream is decoded by HttpClient; compressed bodies have the same budget.
-            bytes = entity.getContent().readNBytes(limit + 1);
-            if (bytes.length > limit) {
-                throw new OdpResponseLimitException("ODP response exceeds its byte limit");
-            }
-        }
+        int limit = status >= 200 && status < 300
+                ? maximumBytes
+                : Math.min(maximumBytes, OdpRequestException.MAXIMUM_PROBLEM_BYTES);
         Map<String, List<String>> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         for (var header : response.getHeaders()) {
             headers.computeIfAbsent(header.getName(), ignored -> new ArrayList<>())
                     .add(header.getValue());
         }
-        return new Response(request, status, HttpHeaders.of(headers, (name, value) -> true), bytes);
+        HttpHeaders fields = HttpHeaders.of(headers, (name, value) -> true);
+        var entity = response.getEntity(); // NOPMD CloseResource - response handler owns closure after cancellation on
+        // failure.
+        byte[] bytes = new byte[0];
+        if (entity != null) {
+            requireWithinLimit(entity.getContentLength(), limit, status, fields);
+            // The entity stream is decoded by HttpClient; compressed bodies have the same budget.
+            bytes = entity.getContent().readNBytes(limit + 1);
+            requireWithinLimit(bytes.length, limit, status, fields);
+        }
+        return new Response(request, status, fields, bytes);
+    }
+
+    private static void requireWithinLimit(long size, int limit, int status, HttpHeaders headers) {
+        if (size <= limit) return;
+        if (status >= java.net.HttpURLConnection.HTTP_BAD_REQUEST) throw OdpRequestException.oversized(status, headers);
+        throw new OdpResponseLimitException("ODP response exceeds its byte limit");
     }
 
     private static final class PeerCheckingExecutor extends HttpRequestExecutor {

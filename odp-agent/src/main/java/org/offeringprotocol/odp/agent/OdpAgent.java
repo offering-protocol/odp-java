@@ -4,7 +4,11 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import org.offeringprotocol.odp.core.OdpJson;
+import org.offeringprotocol.odp.core.OdpOperation;
+import org.offeringprotocol.odp.core.OdpPagination;
 import org.offeringprotocol.odp.core.Offering;
+import org.offeringprotocol.odp.core.SearchCatalog;
 import org.offeringprotocol.odp.core.SearchRequests;
 import org.offeringprotocol.odp.directory.DirectoryClient;
 import org.offeringprotocol.odp.directory.DirectoryModels;
@@ -53,10 +57,56 @@ public final class OdpAgent {
                     events.add(new OfferingEvent(service, offering));
                 }
             } catch (RuntimeException exception) {
-                events.add(new IssueEvent(service, exception.getMessage()));
+                var failure = SearchCapabilityResult.Issue.failure("service", "search-offerings", null, exception);
+                events.add(new IssueEvent(service, failure.message(), failure.code(), failure.responseFailure()));
             }
         }
         return List.copyOf(events);
+    }
+
+    public List<ServiceOfferingResult> searchOfferingResults(
+            DirectoryModels.SearchRequest services, SearchRequests.Offerings offerings, int offeringsPerService) {
+        if (offeringsPerService < 1 || offeringsPerService > 100)
+            throw new IllegalArgumentException("offeringsPerService must be from 1 through 100");
+        OdpJson.parseOfferingSearchRequest(OdpJson.write(Objects.requireNonNull(offerings)));
+        return directory.searchServices(services).items().stream()
+                .map(service -> searchService(service, offerings, offeringsPerService))
+                .toList();
+    }
+
+    private ServiceOfferingResult searchService(
+            DirectoryModels.Service service, SearchRequests.Offerings search, int maximum) {
+        List<Offering> items = new ArrayList<>();
+        List<SearchCapabilityResult.Issue> issues = new ArrayList<>();
+        List<SearchCatalog.ResolvedRefinement> refinements = List.of();
+        try {
+            var client = serviceClients.create(service.serviceOrigin());
+            if (!client.inspection().supports(OdpOperation.SEARCH_OFFERINGS)) {
+                throw new IllegalArgumentException("Service does not advertise search-offerings");
+            }
+            var details = client.searchOfferingsDetails(search, "terse", null, issues);
+            refinements = details.refinements();
+            OdpPagination.iterate(
+                            details.page()::asPage, next -> client.continueOfferings(next, "terse", null), maximum)
+                    .forEachRemaining(items::add);
+        } catch (RuntimeException exception) {
+            if (Thread.currentThread().isInterrupted())
+                throw new IllegalStateException("Offering search interrupted", exception);
+            issues.add(SearchCapabilityResult.Issue.failure("service", "search-offerings", null, exception));
+        }
+        return new ServiceOfferingResult(service, items, refinements, issues);
+    }
+
+    public record ServiceOfferingResult(
+            DirectoryModels.Service service,
+            List<Offering> offerings,
+            List<SearchCatalog.ResolvedRefinement> refinements,
+            List<SearchCapabilityResult.Issue> issues) {
+        public ServiceOfferingResult {
+            offerings = List.copyOf(offerings);
+            refinements = List.copyOf(refinements);
+            issues = List.copyOf(issues);
+        }
     }
 
     @FunctionalInterface
@@ -68,5 +118,14 @@ public final class OdpAgent {
 
     public record OfferingEvent(DirectoryModels.Service service, Offering offering) implements DiscoveryEvent {}
 
-    public record IssueEvent(DirectoryModels.Service service, String message) implements DiscoveryEvent {}
+    public record IssueEvent(
+            DirectoryModels.Service service,
+            String message,
+            String code,
+            SearchCapabilityResult.HttpFailure responseFailure)
+            implements DiscoveryEvent {
+        public IssueEvent(DirectoryModels.Service service, String message) {
+            this(service, message, null, null);
+        }
+    }
 }

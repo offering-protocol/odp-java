@@ -38,7 +38,26 @@ The second argument limits directory Services and the third limits Offerings ret
 Service. Both must be from 1 through 100. Results preserve directory order. A failed Service emits
 an `IssueEvent`; it does not discard successful results from other Services.
 
-This convenience method does not reinterpret a Service that lacks `search-offerings` as a listing
+Use `searchOfferingResults` for typed, Service-scoped refinements.
+
+```java
+var services = new DirectoryModels.SearchRequest("plants", null, 10);
+var search = new SearchRequests.Offerings(
+        "1.0", "fern", null, null, null, null, List.of("color"), 5);
+for (var result : agent.searchOfferingResults(services, search, 10)) {
+    consume(result.service(), result.offerings(), result.refinements(), result.issues());
+}
+```
+
+The method searches one directory page in order and validates each request against that
+Service's advertised capabilities. The search limit sets the page size. The final argument
+caps retained Offerings per Service from 1 through 100. Only the initial page supplies
+refinements. Each group retains its Filter Definition, typed values, counts and count relations.
+Keep groups separate across Services even when identifiers match. An empty result still
+identifies its Service. Check `issues()` for unsupported searches, invalid groups and
+continuation failures. Earlier items and counts remain available if a continuation fails.
+
+The text-only method does not reinterpret a Service that lacks `search-offerings` as a listing
 request. Applications that want that fallback should use `DirectoryClient`, inspect each Service,
 and explicitly choose search or list from the advertised operations.
 
@@ -316,7 +335,15 @@ headers, and parsed ODP Problem Details when supplied. Invalid protocol document
 `OdpValidationException`. Invalid local arguments use `IllegalArgumentException`; unsupported
 operations and transport-boundary failures use `IllegalStateException`.
 
-Response byte and nesting-depth limits throw `OdpResponseLimitException` with
+Oversized HTTP errors retain their status and headers without a parsed problem or automatic
+retry. OpenAPI resolution preserves relative server declarations. The advertised URL cannot
+establish their base after a redirect.
+
+For partial results, check `code()` on `OdpAgent.IssueEvent`, `SearchCapabilityResult.Issue`
+and `OfferingIssue` for `RESPONSE_LIMIT_EXCEEDED`. Inspect `responseFailure()` for a known
+HTTP failure. Either accessor can return `null` when the issue has another cause.
+
+Successful response byte and nesting-depth limits throw `OdpResponseLimitException` with
 `code()` equal to `RESPONSE_LIMIT_EXCEEDED` and `retryable()` equal to `false`.
 This is a local rejection, not an HTTP error. Attribute Schema limit failures remain
 scoped issues: affected attributes are omitted, while other Offering fields remain usable.

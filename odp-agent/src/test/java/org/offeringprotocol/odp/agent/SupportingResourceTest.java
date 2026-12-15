@@ -80,7 +80,7 @@ class SupportingResourceTest {
         assertEquals(
                 "ODP supporting resource request failed with HTTP 404",
                 assertThrows(
-                                IllegalStateException.class,
+                                OdpRequestException.class,
                                 () -> get(request ->
                                         Responses.of(request, 404, "", Map.of("Content-Type", List.of(SCHEMA_TYPE)))))
                         .getMessage());

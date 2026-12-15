@@ -47,7 +47,11 @@ final class SupportingJsonClient {
                 current = next;
             } else {
                 if (status < 200 || status > 299) {
-                    throw new IllegalStateException("ODP supporting resource request failed with HTTP " + status);
+                    throw new OdpRequestException(
+                            status,
+                            "ODP supporting resource request failed with HTTP " + status,
+                            response.headers(),
+                            null);
                 }
                 byte[] bytes = response.body();
                 if (bytes.length > maximumBytes) {

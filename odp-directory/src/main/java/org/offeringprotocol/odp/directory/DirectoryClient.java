@@ -19,12 +19,14 @@ import java.util.Set;
 import org.offeringprotocol.odp.core.OdpJson;
 import org.offeringprotocol.odp.core.OdpJsonNode;
 import org.offeringprotocol.odp.core.OdpMediaType;
+import org.offeringprotocol.odp.core.OdpResponseLimitException;
 import org.offeringprotocol.odp.core.ServiceDocument;
 
 /** Client for the canonical ODP directory. */
 public final class DirectoryClient {
     private static final String METHOD_GET = "GET";
     private static final String METHOD_POST = "POST";
+    static final String LIMIT_MESSAGE = "Directory response exceeds its byte limit";
     private static final int MAXIMUM_BYTES = 524_288;
     /** A failure message travels into logs, so an error body is read and quoted far more tightly. */
     private static final int MAXIMUM_ERROR_BYTES = 16_384;
@@ -149,6 +151,7 @@ public final class DirectoryClient {
             try {
                 response = httpClient.send(builder.build(), boundedBodyHandler());
             } catch (IOException exception) {
+                rethrowSubscriberFailure(exception);
                 throw new IllegalStateException("Directory request failed", exception);
             } catch (InterruptedException exception) {
                 Thread.currentThread().interrupt();
@@ -176,14 +179,11 @@ public final class DirectoryClient {
         boolean failure = response.statusCode() < 200 || response.statusCode() > 299;
         int limit = failure ? MAXIMUM_ERROR_BYTES : MAXIMUM_BYTES;
         // Retain checks for injected HttpClient implementations that do not apply the body handler.
-        response.headers().firstValueAsLong("Content-Length").ifPresent(declared -> {
-            if (declared > limit) {
-                throw new IllegalStateException("Directory response exceeds its byte limit");
-            }
-        });
         byte[] body = response.body();
-        if (body.length > limit) {
-            throw new IllegalStateException("Directory response exceeds its byte limit");
+        if (response.headers().firstValueAsLong("Content-Length").orElse(-1) > limit || body.length > limit) {
+            if (response.statusCode() >= java.net.HttpURLConnection.HTTP_BAD_REQUEST)
+                throw oversizedFailure(response.statusCode(), response.headers());
+            throw new OdpResponseLimitException(LIMIT_MESSAGE);
         }
         String text = new String(body, StandardCharsets.UTF_8);
         if (failure) {
@@ -202,7 +202,17 @@ public final class DirectoryClient {
 
     static HttpResponse.BodyHandler<byte[]> boundedBodyHandler() {
         return info -> new BoundedBodySubscriber(
-                info.statusCode() >= 200 && info.statusCode() <= 299 ? MAXIMUM_BYTES : MAXIMUM_ERROR_BYTES);
+                info, info.statusCode() >= 200 && info.statusCode() <= 299 ? MAXIMUM_BYTES : MAXIMUM_ERROR_BYTES);
+    }
+
+    // HttpClient.send wraps failures raised by the response subscriber in IOException.
+    private static void rethrowSubscriberFailure(IOException exception) {
+        if (exception.getCause() instanceof DirectoryRequestException failure) throw failure;
+        if (exception.getCause() instanceof OdpResponseLimitException limit) throw limit;
+    }
+
+    static DirectoryRequestException oversizedFailure(int status, HttpHeaders headers) {
+        return new DirectoryRequestException(status, "Directory request failed with HTTP " + status, headers);
     }
 
     /**

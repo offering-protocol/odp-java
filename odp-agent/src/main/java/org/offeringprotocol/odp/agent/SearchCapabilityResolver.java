@@ -127,13 +127,10 @@ final class SearchCapabilityResolver {
                 }
             });
             unsupported.forEach(id -> issue(scope, kind, id, "Unsupported capability definition"));
-        } catch (OdpRequestException exception) {
-            issues.add(new SearchCapabilityResult.Issue(
-                    scope, kind, null, exception.getMessage(), SearchCapabilityResult.HttpFailure.from(exception)));
-        } catch (IllegalArgumentException | IllegalStateException exception) {
+        } catch (IllegalArgumentException | IllegalStateException | OdpRequestException exception) {
             if (Thread.currentThread().isInterrupted())
                 throw new IllegalStateException("Capability resolution interrupted", exception);
-            issue(scope, kind, null, exception.getMessage());
+            issues.add(SearchCapabilityResult.Issue.failure(scope, kind, null, exception));
         }
     }
 
