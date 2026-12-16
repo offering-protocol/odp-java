@@ -348,6 +348,58 @@ class OdpAgentTest {
         assertEquals(List.of("https://fast.example"), visited);
     }
 
+    @Test
+    void validatesEachServiceBeforeSearch() {
+        List<String> dispatch = new ArrayList<>();
+        var agent = new OdpAgent(
+                directory(),
+                origin -> OdpServiceClient.create(URI.create(origin), request -> {
+                    if (request.method().equals("GET"))
+                        return Responses.ok(request, refiningDocument(origin.contains("fast") ? "string" : "boolean"));
+                    dispatch.add(origin);
+                    return Responses.ok(request, "{\"odp_version\":\"1.0\",\"items\":[]}");
+                }));
+        var search = org.offeringprotocol.odp.core.OdpJson.parseOfferingSearchRequest("""
+            {"odp_version":"1.0","filters":[{"id":"kind","operator":"eq","value":"red"}],"refinements":["kind"]}
+            """);
+        var results = agent.searchOfferingResults(SERVICES, search, 2);
+        assertEquals(List.of("https://fast.example"), dispatch);
+        assertTrue(results.get(0).issues().isEmpty());
+        assertEquals(1, results.get(1).issues().size());
+    }
+
+    @Test
+    void retryBudgetSpansDirectoryServiceInspectionAndContinuation() {
+        var transport = new StubHttpClient();
+        transport.throttled = true;
+        List<String> calls = new ArrayList<>();
+        var agent = new OdpAgent(
+                DirectoryClient.create(DirectoryEnvironment.SANDBOX, transport),
+                origin -> OdpServiceClient.create(URI.create(origin), request -> {
+                    String path = request.uri().getPath();
+                    String key = (origin.contains("fast") ? "a" : "b") + path;
+                    calls.add(key);
+                    if (origin.contains("fast")
+                            && (path.equals("/next") || java.util.Collections.frequency(calls, key) == 1))
+                        return Responses.of(request, 503, "", Map.of("Retry-After", List.of("0")));
+                    if (path.equals("/.well-known/odp")) return Responses.ok(request, SEARCHING_DOCUMENT);
+                    return Responses.ok(
+                            request,
+                            origin.contains("fast")
+                                    ? "{\"odp_version\":\"1.0\",\"items\":[{\"id\":\"one\",\"name\":\"One\"}],\"next\":\"/next\"}"
+                                    : "{\"odp_version\":\"1.0\",\"items\":[{\"id\":\"two\",\"name\":\"Two\"}]}");
+                }));
+        var result = agent.searchOfferingResults(
+                SERVICES, new SearchRequests.Offerings("1.0", "plants", null, null, null, null, null, null), 3);
+        assertEquals(2, transport.calls);
+        assertEquals(7, calls.size(), calls.toString());
+        assertEquals(1, java.util.Collections.frequency(calls, "a/next"));
+        assertEquals("one", result.get(0).offerings().get(0).id());
+        assertEquals(503, result.get(0).issues().get(0).responseFailure().status());
+        assertEquals("two", result.get(1).offerings().get(0).id());
+        assertTrue(result.get(1).issues().isEmpty());
+    }
+
     private static DirectoryClient directory() {
         return DirectoryClient.create(DirectoryEnvironment.SANDBOX, new StubHttpClient());
     }
@@ -364,6 +416,9 @@ class OdpAgentTest {
 
     /** The directory client speaks to an {@link HttpClient}, so its answers are stubbed at that seam. */
     private static final class StubHttpClient extends HttpClient {
+        private boolean throttled;
+        private int calls;
+
         @Override
         public java.util.Optional<java.net.CookieHandler> cookieHandler() {
             return java.util.Optional.empty();
@@ -412,6 +467,9 @@ class OdpAgentTest {
         @SuppressWarnings("unchecked")
         @Override
         public <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+            calls++;
+            if (throttled && calls == 1)
+                return (HttpResponse<T>) Responses.of(request, 429, "", Map.of("Retry-After", List.of("0")));
             return (HttpResponse<T>)
                     Responses.of(request, 200, DIRECTORY_RESULTS, Map.of("Content-Type", List.of("application/json")));
         }

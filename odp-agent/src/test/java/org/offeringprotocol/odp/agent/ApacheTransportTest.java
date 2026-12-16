@@ -23,6 +23,7 @@ import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.offeringprotocol.odp.core.OdpJson;
 import org.offeringprotocol.odp.core.OdpResponseLimitException;
 
 class ApacheTransportTest {
@@ -102,15 +103,15 @@ class ApacheTransportTest {
             exchange.close();
         });
         OdpServiceClient client = OdpServiceClient.create(origin, transport);
-        var page = client.searchOfferings(
-                new org.offeringprotocol.odp.core.SearchRequests.Offerings(
-                        "1.0", "plants", null, null, null, null, null, null),
-                "terse",
-                null);
+        var input = OdpJson.parseOfferingSearchRequest("""
+                {"odp_version":"1.0","query":"plants","collection_id":"selected","include_descendants":true,
+                "filters":[{"id":"size","operator":"eq","value":3}],"sort":"local","refinements":["color"],"limit":7}
+                """);
+        var page = client.searchOfferings(input, "terse", null);
         assertTrue(page.items().isEmpty());
         assertEquals(2, attempts.get());
         assertEquals(bodies.get(0), bodies.get(1));
-        assertTrue(bodies.get(0).contains("plants"));
+        assertEquals(OdpJson.write(input), bodies.get(0));
     }
 
     @Test

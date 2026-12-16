@@ -12,6 +12,7 @@ import org.offeringprotocol.odp.core.SearchCatalog;
 import org.offeringprotocol.odp.core.SearchRequests;
 import org.offeringprotocol.odp.directory.DirectoryClient;
 import org.offeringprotocol.odp.directory.DirectoryModels;
+import org.offeringprotocol.odp.directory.ReadRetryPolicy;
 
 /** Two-stage directory-to-Service Offering discovery. */
 public final class OdpAgent {
@@ -28,6 +29,10 @@ public final class OdpAgent {
     }
 
     public List<DiscoveryEvent> searchOfferings(String query, int maximumServices, int offeringsPerService) {
+        return ReadRetryPolicy.DEFAULT.execute(() -> searchFirstPages(query, maximumServices, offeringsPerService));
+    }
+
+    private List<DiscoveryEvent> searchFirstPages(String query, int maximumServices, int offeringsPerService) {
         if (maximumServices < 1 || maximumServices > 100) {
             throw new IllegalArgumentException("maximumServices must be from 1 through 100");
         }
@@ -57,6 +62,8 @@ public final class OdpAgent {
                     events.add(new OfferingEvent(service, offering));
                 }
             } catch (RuntimeException exception) {
+                if (Thread.currentThread().isInterrupted())
+                    throw new IllegalStateException("Offering search interrupted", exception);
                 var failure = SearchCapabilityResult.Issue.failure("service", "search-offerings", null, exception);
                 events.add(new IssueEvent(service, failure.message(), failure.code(), failure.responseFailure()));
             }
@@ -65,6 +72,11 @@ public final class OdpAgent {
     }
 
     public List<ServiceOfferingResult> searchOfferingResults(
+            DirectoryModels.SearchRequest services, SearchRequests.Offerings offerings, int offeringsPerService) {
+        return ReadRetryPolicy.DEFAULT.execute(() -> searchGrouped(services, offerings, offeringsPerService));
+    }
+
+    private List<ServiceOfferingResult> searchGrouped(
             DirectoryModels.SearchRequest services, SearchRequests.Offerings offerings, int offeringsPerService) {
         if (offeringsPerService < 1 || offeringsPerService > 100)
             throw new IllegalArgumentException("offeringsPerService must be from 1 through 100");

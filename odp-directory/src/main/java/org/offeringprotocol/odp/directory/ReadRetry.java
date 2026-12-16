@@ -1,8 +1,8 @@
-package org.offeringprotocol.odp.agent;
+package org.offeringprotocol.odp.directory;
 
-import java.io.IOException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
@@ -11,12 +11,13 @@ import java.time.format.DateTimeParseException;
 import java.util.Locale;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.DoubleSupplier;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /** One retry budget for a read-only ODP operation, including its redirects. */
 final class ReadRetry {
-    private static final long BUDGET_MILLIS = 30_000;
+    private final ReadRetryPolicy policy;
     private static final int SINGLE_HEADER = 1;
     private static final DateTimeFormatter RFC850 =
             DateTimeFormatter.ofPattern("dd-MMM-uu HH:mm:ss zzz", Locale.ENGLISH);
@@ -30,15 +31,22 @@ final class ReadRetry {
     private final long started;
     private int retries;
 
-    ReadRetry() {
+    ReadRetry(ReadRetryPolicy policy) {
         this(
+                policy,
                 System::nanoTime,
                 Instant::now,
                 Thread::sleep,
                 () -> ThreadLocalRandom.current().nextDouble());
     }
 
-    ReadRetry(LongSupplier nanos, Supplier<Instant> clock, Sleeper sleeper, DoubleSupplier jitter) {
+    ReadRetry(
+            ReadRetryPolicy policy,
+            LongSupplier nanos,
+            Supplier<Instant> clock,
+            Sleeper sleeper,
+            DoubleSupplier jitter) {
+        this.policy = policy;
         this.nanos = nanos;
         this.clock = clock;
         this.sleeper = sleeper;
@@ -46,35 +54,38 @@ final class ReadRetry {
         this.started = nanos.getAsLong();
     }
 
-    HttpResponse<byte[]> send(OdpTransport transport, HttpRequest request, int maximumBytes)
-            throws IOException, InterruptedException {
+    HttpResponse<byte[]> send(HttpRequest request, Function<HttpRequest, HttpResponse<byte[]>> attempt) {
         while (true) {
-            if (Thread.currentThread().isInterrupted()) {
-                throw new InterruptedException("ODP request was interrupted");
+            if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("ODP request was interrupted");
+            long remaining = remainingNanos();
+            if (remaining <= 0) throw new IllegalStateException("ODP read deadline exceeded");
+            HttpRequest bounded = request;
+            if (remaining < request.timeout().map(Duration::toNanos).orElse(Long.MAX_VALUE)) {
+                bounded = HttpRequest.newBuilder(request, (name, value) -> true)
+                        .timeout(Duration.ofNanos(remaining))
+                        .build();
             }
-            HttpResponse<byte[]> response = transport.send(request, maximumBytes);
+            HttpResponse<byte[]> response = attempt.apply(bounded);
             int status = response.statusCode();
-            if (status >= java.net.HttpURLConnection.HTTP_BAD_REQUEST
-                    && (response.headers().firstValueAsLong("Content-Length").orElse(-1)
-                                    > OdpRequestException.MAXIMUM_PROBLEM_BYTES
-                            || response.body().length > OdpRequestException.MAXIMUM_PROBLEM_BYTES)) {
-                throw OdpRequestException.oversized(status, response.headers());
-            }
-            if ((status != 429 && status != 503) || retries == 3) {
-                return response;
-            }
+            if ((status != 429 && status != 503) || retries == policy.maxRetries()) return response;
             long delay = delay(response);
-            long elapsed = (nanos.getAsLong() - started) / 1_000_000;
-            if (delay < 0 || elapsed >= BUDGET_MILLIS || delay > BUDGET_MILLIS - elapsed) {
+            long waitLeft = policy.maxWait().toNanos() - (nanos.getAsLong() - started);
+            if (delay < 0 || waitLeft <= 0 || delay > waitLeft / 1_000_000 || delay * 1_000_000 >= remainingNanos())
                 return response;
+            if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("ODP request was interrupted");
+            try {
+                sleeper.sleep(delay);
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("ODP request was interrupted", exception);
             }
-            sleeper.sleep(delay);
-            // Scheduling delays must not turn a permitted wait into an unbounded retry window.
-            if ((nanos.getAsLong() - started) / 1_000_000 > BUDGET_MILLIS) {
-                return response;
-            }
+            if (nanos.getAsLong() - started > policy.maxWait().toNanos() || remainingNanos() <= 0) return response;
             retries++;
         }
+    }
+
+    private long remainingNanos() {
+        return policy.timeout() == null ? Long.MAX_VALUE : policy.timeout().toNanos() - (nanos.getAsLong() - started);
     }
 
     private long delay(HttpResponse<byte[]> response) {

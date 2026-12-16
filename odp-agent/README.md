@@ -106,12 +106,28 @@ requests use the transport on each call. Applications that add caching must hono
 directives and validators and keep responses isolated by authentication context. The retained
 Service inspection is a snapshot, not a freshness-managed HTTP cache.
 
+## Read retries
+
 Read-only ODP requests retry HTTP 429 and 503 at most three times within a 30-second retry
 window. `Retry-After` is honored when its delay fits within that window. A 503 without that header
 uses exponential backoff with jitter. Missing delay information on 429, malformed delays,
 non-transient responses, and transport failures return without automatic retry. Interruption stops
 waiting. This policy also applies to supporting-document retrieval; it never executes or retries
 an Offering Action.
+
+One synchronous discovery call shares the retry budget across Directory reads, Service inspection,
+capability sources, redirects and continuation pages. Only the failed request is repeated. Use
+`ReadRetryPolicy` from `org.offeringprotocol.odp.directory` to set a shorter window or deadline.
+Set the retry count to zero to disable retries.
+
+```java
+var policy = new ReadRetryPolicy(1, Duration.ofSeconds(3), Duration.ofSeconds(5));
+var events = policy.execute(() -> agent.searchOfferings("plants", 10, 10));
+```
+
+The outermost scope on the calling thread owns the budget. Wrap the entire iteration in
+`execute` when driving pagination manually. Custom transports must honor the request timeout
+and interruption for the operation deadline to bound in-flight calls.
 
 ## Navigate Collections and Offerings
 
@@ -221,14 +237,15 @@ OfferingSearchDetails result = service.searchOfferingsDetails(request, "terse", 
 Offerings together with normalized refinements and issues. Invalid refinement groups are omitted
 without discarding the Offerings or valid groups. Each normalized group includes its Filter
 Definition, so the caller can interpret the values and units without joining identifiers itself.
-Scoped HTTP failures retain the status, headers, and parsed problem in `responseFailure()`; the SDK
-does not enroll, pay, or automatically retry them. Thread interruption stops resolution.
+Scoped HTTP failures retain the status, headers, and parsed problem in `responseFailure()`.
+Thread interruption stops resolution.
 
-The lower-level `searchOfferings` sends the supplied request without fetching capability sources.
-It validates the response structure and requested refinement identifiers, but does not perform
-definition-dependent validation. Callers managing their own capability catalog can use
-`SearchCatalog.validateRequest` and `validateRefinements` directly. Catalogs are request-context
-dependent: do not reuse them across different Services, selected Collections, or access contexts.
+Both search methods validate supplied filters, sorts and requested refinements against the
+Service and selected Collection before dispatch. The lower-level `searchOfferings` skips
+capability reads for plain text searches. A failed source leaves unknown selectors of that kind
+unresolved. Known contradictions and quarantined definitions still fail. A direct call throws
+`IllegalArgumentException` and grouped discovery records an issue for that Service.
+`SearchCatalog.validateRequest` remains strict for callers with a complete catalog.
 Create a fresh Service client when changing its authentication context; its Service Document is
 the snapshot retrieved during inspection.
 

@@ -92,8 +92,7 @@ final class Stub extends HttpClient {
                 : Map.of("Content-Type", List.of(contentType), "Content-Length", List.of(Long.toString(declared)));
     }
 
-    private static HttpResponse<byte[]> reply(
-            HttpRequest request, int status, String body, Map<String, List<String>> headers) {
+    static HttpResponse<byte[]> reply(HttpRequest request, int status, String body, Map<String, List<String>> headers) {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         return new HttpResponse<byte[]>() {
             @Override
