@@ -234,8 +234,10 @@ OfferingSearchDetails result = service.searchOfferingsDetails(request, "terse", 
 ```
 
 `searchOfferingsDetails` resolves capabilities, validates the request against them, and returns
-Offerings together with normalized refinements and issues. Invalid refinement groups are omitted
-without discarding the Offerings or valid groups. Each normalized group includes its Filter
+Offerings together with normalized refinements and issues. Both search methods omit rejected
+refinement groups while retaining Offerings and valid groups. A Service may omit a requested
+group. Detailed and grouped results identify rejected filters alongside independent failures,
+including unavailable definitions and continuation errors during grouped traversal. Each normalized group includes its Filter
 Definition, so the caller can interpret the values and units without joining identifiers itself.
 Scoped HTTP failures retain the status, headers, and parsed problem in `responseFailure()`.
 Thread interruption stops resolution.

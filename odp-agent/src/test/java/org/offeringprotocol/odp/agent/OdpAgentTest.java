@@ -291,6 +291,32 @@ class OdpAgentTest {
     }
 
     @Test
+    void groupRejectionAndContinuationFailureAreIndependent() {
+        var calls = new ArrayList<String>();
+        var agent = new OdpAgent(
+                directory(),
+                origin -> OdpServiceClient.create(URI.create(origin), request -> {
+                    calls.add(request.method());
+                    if (request.uri().getPath().equals("/.well-known/odp"))
+                        return Responses.ok(request, refiningDocument(origin.contains("fast") ? "boolean" : "string"));
+                    if (request.uri().getPath().equals("/next")) return Responses.of(request, 410, "", Map.of());
+                    return Responses.ok(request, """
+                {"odp_version":"1.0","items":[{"id":"one","name":"One"}],"next":"/next",
+                "refinements":[{"filter_id":"kind","values":[{"value":"true","count":17}]}]}
+                """);
+                }));
+        var results = agent.searchOfferingResults(SERVICES, SEARCH, 2);
+        assertEquals(List.of("GET", "POST", "GET", "GET", "POST", "GET"), calls);
+        var rejected = results.get(0);
+        assertEquals(1, rejected.offerings().size());
+        assertTrue(rejected.refinements().isEmpty());
+        assertEquals("kind", rejected.issues().get(0).identifier());
+        assertEquals(410, rejected.issues().get(1).responseFailure().status());
+        assertEquals(17, results.get(1).refinements().get(0).values().get(0).count());
+        assertEquals(410, results.get(1).issues().get(0).responseFailure().status());
+    }
+
+    @Test
     void exposesSizeFailuresOnBothAggregatePaths() {
         for (boolean inspection : new boolean[] {true, false}) {
             var agent = new OdpAgent(
