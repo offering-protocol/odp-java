@@ -9,6 +9,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -187,6 +188,83 @@ class OdpAgentTest {
         return SEARCHING_DOCUMENT.replace("\"http\"", """
                         "search_capabilities":{"filters":{"inline":[{"id":"kind","title":"Kind","description":"Category","type":"%s","operators":["eq"],"refinable":true}]}},"http"
                         """.formatted(type));
+    }
+
+    @Test
+    void preservesValidatedResultsAcrossServiceFailures() {
+        for (String scenario : List.of("continuation", "retry", "first", "invalid", "cap", "interrupt")) {
+            var calls = new ArrayList<String>();
+            boolean retry = scenario.equals("retry");
+            String delay = retry ? "0" : "60";
+            var headers = Map.of("Retry-After", List.of(delay));
+            var search = new SearchRequests.Offerings("1.0", "gpu", null, null, null, null, List.of("kind"), 10);
+            var agent = new OdpAgent(
+                    directory(),
+                    origin -> OdpServiceClient.create(URI.create(origin), request -> {
+                        String path = request.uri().getPath();
+                        if (path.equals("/.well-known/odp")) return Responses.ok(request, refiningDocument("string"));
+                        calls.add(request.uri().getHost() + path);
+                        if (origin.contains("slow")) return Responses.ok(request, """
+                        {"odp_version":"1.0","items":[{"id":"other","name":"Other"}]}
+                        """);
+                        if (scenario.equals("first")) return Responses.of(request, 429, "", headers);
+                        if (path.equals("/next")) {
+                            if (scenario.equals("interrupt")) throw new InterruptedException();
+                            if (scenario.equals("invalid")) return Responses.ok(request, """
+                            {"odp_version":"1.0","items":[{"id":"bad","name":"Bad"},{}]}
+                            """);
+                            return Responses.of(request, 429, "", headers);
+                        }
+                        var items = java.util.stream.IntStream.range(0, 10)
+                                .mapToObj(i -> "{\"id\":\"item" + i + "\",\"name\":\"GPU\"}")
+                                .toList();
+                        return Responses.ok(request, """
+                        {"odp_version":"1.0","items":[%s],"next":"/next","refinements":[{"filter_id":"kind","values":[{"value":"red","count":17}]}]}
+                        """.formatted(String.join(",", items)));
+                    }));
+            String initial = "fast.example/odp/offerings/search";
+            String other = "slow.example/odp/offerings/search";
+            if (scenario.equals("interrupt")) {
+                try {
+                    assertThrows(IllegalStateException.class, () -> agent.searchOfferingResults(SERVICES, search, 11));
+                    assertTrue(Thread.currentThread().isInterrupted());
+                } finally {
+                    Thread.interrupted();
+                }
+                assertEquals(List.of(initial, "fast.example/next"), calls);
+                continue;
+            }
+            boolean cap = scenario.equals("cap");
+            boolean first = scenario.equals("first");
+            var results = agent.searchOfferingResults(SERVICES, search, cap ? 10 : 11);
+            var expected = new ArrayList<>(List.of(initial));
+            if (!first && !cap) expected.addAll(java.util.Collections.nCopies(retry ? 4 : 1, "fast.example/next"));
+            expected.add(other);
+            assertEquals(expected, calls);
+            assertEquals(2, results.size());
+            var a = results.get(0);
+            assertEquals("https://fast.example", a.service().serviceOrigin());
+            assertEquals(first ? 0 : 10, a.offerings().size());
+            for (int i = 0; i < a.offerings().size(); i++)
+                assertEquals("item" + i, a.offerings().get(i).id());
+            assertEquals(first ? 0 : 1, a.refinements().size());
+            if (!first) {
+                var buckets = a.refinements().get(0).values();
+                assertEquals(1, buckets.size());
+                assertEquals(17, buckets.get(0).count());
+            }
+            assertEquals(cap ? 0 : 1, a.issues().size());
+            if (first || retry || scenario.equals("continuation")) {
+                var failure = a.issues().get(0).responseFailure();
+                assertEquals(429, failure.status());
+                assertEquals(List.of(delay), failure.headers().allValues("Retry-After"));
+            }
+            assertEquals("https://slow.example", results.get(1).service().serviceOrigin());
+            assertEquals(1, results.get(1).offerings().size());
+            assertTrue(results.get(1).refinements().isEmpty());
+            assertEquals("other", results.get(1).offerings().get(0).id());
+            assertTrue(results.get(1).issues().isEmpty());
+        }
     }
 
     @Test
