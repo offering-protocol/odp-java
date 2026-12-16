@@ -25,6 +25,7 @@ import org.offeringprotocol.odp.core.OfferingPage;
 import org.offeringprotocol.odp.core.OperationDescriptor;
 import org.offeringprotocol.odp.core.Page;
 import org.offeringprotocol.odp.core.ProblemDetails;
+import org.offeringprotocol.odp.core.SearchCatalog;
 import org.offeringprotocol.odp.core.SearchRequests;
 import org.offeringprotocol.odp.directory.ReadRetryPolicy;
 
@@ -198,14 +199,12 @@ public final class OdpServiceClient {
         String body = OdpJson.write(request);
         OdpJson.parseOfferingSearchRequest(body);
         if (request.filters() != null || request.sort() != null || request.refinements() != null) {
-            SearchCapabilityResolver.validate(resolveSearchCapabilities(request.collectionId(), language), request);
+            return searchOfferingsDetails(request, selected, language, new ArrayList<>())
+                    .page();
         }
-        String json = requestOperation(OdpOperation.SEARCH_OFFERINGS, null, selected, null, language, body);
-        requireTerseActions(json, selected, true);
-        OfferingPage page = parseAgentOfferingSearchResponse(json);
-        page.items().forEach(item -> requireOffering(item, selected, true));
-        org.offeringprotocol.odp.core.SearchCatalog.validateRefinementContext(page, request, false);
-        return page;
+        var empty = new SearchCapabilityResult(new SearchCatalog(List.of(), List.of()), List.of());
+        return readSearchPage(request, selected, language, body, empty, new ArrayList<>())
+                .page();
     }
 
     public Offering getOffering(String id, String representation, String language) {
@@ -233,14 +232,23 @@ public final class OdpServiceClient {
         issues.addAll(capabilities.issues());
         SearchCapabilityResolver.validate(capabilities, search);
         String selected = requireRepresentation(representation);
-        String json =
-                requestOperation(OdpOperation.SEARCH_OFFERINGS, null, selected, null, language, OdpJson.write(search));
+        return readSearchPage(search, selected, language, OdpJson.write(search), capabilities, issues);
+    }
+
+    private OfferingSearchDetails readSearchPage(
+            SearchRequests.Offerings search,
+            String selected,
+            String language,
+            String body,
+            SearchCapabilityResult capabilities,
+            List<SearchCapabilityResult.Issue> issues) {
+        String json = requestOperation(OdpOperation.SEARCH_OFFERINGS, null, selected, null, language, body);
         requireTerseActions(json, selected, true);
         OdpJsonNode document = OdpJson.parseTree(json);
         OdpJsonNode groups = document.remove(REFINEMENTS_FIELD);
         OfferingPage page = parseAgentOfferingSearchResponse(document.toString());
         page.items().forEach(item -> requireOffering(item, selected, true));
-        List<org.offeringprotocol.odp.core.SearchCatalog.ResolvedRefinement> resolved = new ArrayList<>();
+        List<SearchCatalog.ResolvedRefinement> resolved = new ArrayList<>();
         List<OfferingPage.RefinementGroup> accepted = new ArrayList<>();
         if (groups != null) {
             normalizeRefinements(groups, search, capabilities, accepted, resolved, issues);
@@ -263,7 +271,7 @@ public final class OdpServiceClient {
             SearchRequests.Offerings search,
             SearchCapabilityResult capabilities,
             List<OfferingPage.RefinementGroup> accepted,
-            List<org.offeringprotocol.odp.core.SearchCatalog.ResolvedRefinement> resolved,
+            List<SearchCatalog.ResolvedRefinement> resolved,
             List<SearchCapabilityResult.Issue> issues) {
         if (!groups.isArray() || groups.isEmpty() || groups.size() > 16) {
             issues.add(new SearchCapabilityResult.Issue(

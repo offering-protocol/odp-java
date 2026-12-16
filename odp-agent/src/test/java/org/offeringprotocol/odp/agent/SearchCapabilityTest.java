@@ -172,6 +172,72 @@ class SearchCapabilityTest {
         assertThrows(IllegalArgumentException.class, () -> service.continueOfferings("/next", "terse", null));
     }
 
+    @Test
+    void plainAndDetailedSearchShareOneLinkedCatalogPerRead() {
+        for (boolean detailed : List.of(false, true)) {
+            var calls = new ArrayList<String>();
+            var service = client("{\"filters\":{\"linked\":{\"href\":\"/filters\"}}}", request -> {
+                calls.add(request.method());
+                if (request.uri().getPath().equals("/filters")) return Responses.ok(request, """
+                    {"odp_version":"1.0","items":[
+                    {"id":"flag","type":"boolean","title":"Flag","description":"Flag","operators":["eq"],"refinable":true},
+                    {"id":"text","type":"string","title":"Text","description":"Text","operators":["eq"],"refinable":true},
+                    {"id":"missing","type":"string","title":"Missing","description":"Missing","operators":["eq"],"refinable":true}]}
+                    """);
+                return Responses.ok(request, """
+                    {"odp_version":"1.0","items":[{"id":"plant","name":"Plant"}],"next":"/next","refinements":[
+                    {"filter_id":"flag","values":[{"value":"true","count":5}]},
+                    {"filter_id":"text","values":[{"value":"true","count":0,"count_relation":"lower_bound"}]}]}
+                    """);
+            });
+            var input = search("\"refinements\":[\"flag\",\"text\",\"missing\"]");
+            org.offeringprotocol.odp.core.OfferingPage page;
+            if (detailed) {
+                var result = service.searchOfferingsDetails(input, null, null);
+                assertEquals(1, result.issues().size());
+                assertEquals("flag", result.issues().get(0).identifier());
+                assertEquals("string", result.refinements().get(0).filter().type());
+                page = result.page();
+            } else page = service.searchOfferings(input, null, null);
+            assertEquals(List.of("GET", "POST"), calls);
+            assertEquals("plant", page.items().get(0).id());
+            assertEquals("/next", page.next());
+            assertEquals(1, page.refinements().size());
+            var group = page.refinements().get(0);
+            assertEquals("text", group.filterId());
+            var bucket = group.values().get(0);
+            assertEquals("\"true\"", bucket.value().toString());
+            assertEquals(0, bucket.count());
+            assertEquals("lower_bound", bucket.countRelation());
+        }
+    }
+
+    @Test
+    void unavailableFilterAndUnrequestedGroupPreserveItems() {
+        List<String> calls = new ArrayList<>();
+        var service = client("{\"filters\":{\"linked\":{\"href\":\"/filters\"}}}", request -> {
+            calls.add(request.method());
+            if (request.method().equals("GET"))
+                return Responses.of(request, 503, "", Map.of("Retry-After", List.of("60")));
+            return Responses.ok(request, """
+                {"odp_version":"1.0","items":[{"id":"plant","name":"Plant"}],"refinements":[
+                {"filter_id":"color","values":[{"value":"green","count":9}]}]}
+                """);
+        });
+        var requested = search("\"refinements\":[\"color\"]");
+        var details = service.searchOfferingsDetails(requested, null, null);
+        assertEquals("color", details.issues().get(1).identifier());
+        assertNull(details.issues().get(1).code());
+        for (var page : List.of(
+                details.page(),
+                service.searchOfferings(requested, null, null),
+                service.searchOfferings(search("\"limit\":5"), null, null))) {
+            assertEquals(1, page.items().size());
+            assertNull(page.refinements());
+        }
+        assertEquals(List.of("GET", "POST", "GET", "POST", "POST"), calls);
+    }
+
     private static final String EMPTY_PAGE = "{\"odp_version\":\"1.0\",\"items\":[]}";
     private static final String SORT = """
         "sorts":{"inline":[{"id":"smallest","title":"Smallest","description":"Smallest","keys":[
