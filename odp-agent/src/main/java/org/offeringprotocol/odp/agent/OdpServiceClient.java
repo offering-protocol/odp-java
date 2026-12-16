@@ -26,6 +26,7 @@ import org.offeringprotocol.odp.core.OperationDescriptor;
 import org.offeringprotocol.odp.core.Page;
 import org.offeringprotocol.odp.core.ProblemDetails;
 import org.offeringprotocol.odp.core.SearchRequests;
+import org.offeringprotocol.odp.directory.ReadRetryPolicy;
 
 /** Validated ODP Service inspection and catalog client. */
 public final class OdpServiceClient {
@@ -118,6 +119,10 @@ public final class OdpServiceClient {
     }
 
     public SearchCapabilityResult resolveSearchCapabilities(String collectionId, String language) {
+        return ReadRetryPolicy.DEFAULT.execute(() -> resolveCapabilities(collectionId, language));
+    }
+
+    private SearchCapabilityResult resolveCapabilities(String collectionId, String language) {
         OdpJsonNode collectionCapabilities = null;
         List<SearchCapabilityResult.Issue> collectionIssues = new ArrayList<>();
         if (collectionId != null && serviceInspection.supports(OdpOperation.SEARCH_OFFERINGS)) {
@@ -131,8 +136,8 @@ public final class OdpServiceClient {
             } catch (IllegalArgumentException | IllegalStateException | OdpRequestException exception) {
                 if (Thread.currentThread().isInterrupted())
                     throw new IllegalStateException("Capability resolution interrupted", exception);
-                collectionIssues.add(
-                        SearchCapabilityResult.Issue.failure("collection", "capabilities", collectionId, exception));
+                collectionIssues.add(SearchCapabilityResult.Issue.failure(
+                        "collection", SearchCapabilityResolver.CAPABILITIES_KIND, collectionId, exception));
             }
         }
         SearchCapabilityResult result = new SearchCapabilityResolver(
@@ -185,9 +190,17 @@ public final class OdpServiceClient {
     }
 
     public OfferingPage searchOfferings(SearchRequests.Offerings request, String representation, String language) {
+        return ReadRetryPolicy.DEFAULT.execute(() -> searchPage(request, representation, language));
+    }
+
+    private OfferingPage searchPage(SearchRequests.Offerings request, String representation, String language) {
         String selected = requireRepresentation(representation);
-        String json =
-                requestOperation(OdpOperation.SEARCH_OFFERINGS, null, selected, null, language, OdpJson.write(request));
+        String body = OdpJson.write(request);
+        OdpJson.parseOfferingSearchRequest(body);
+        if (request.filters() != null || request.sort() != null || request.refinements() != null) {
+            SearchCapabilityResolver.validate(resolveSearchCapabilities(request.collectionId(), language), request);
+        }
+        String json = requestOperation(OdpOperation.SEARCH_OFFERINGS, null, selected, null, language, body);
         requireTerseActions(json, selected, true);
         OfferingPage page = parseAgentOfferingSearchResponse(json);
         page.items().forEach(item -> requireOffering(item, selected, true));
@@ -207,7 +220,8 @@ public final class OdpServiceClient {
     public OfferingSearchDetails searchOfferingsDetails(
             SearchRequests.Offerings search, String representation, String language) {
         OdpJson.parseOfferingSearchRequest(OdpJson.write(search));
-        return searchOfferingsDetails(search, representation, language, new ArrayList<>());
+        return ReadRetryPolicy.DEFAULT.execute(
+                () -> searchOfferingsDetails(search, representation, language, new ArrayList<>()));
     }
 
     OfferingSearchDetails searchOfferingsDetails(
@@ -217,7 +231,7 @@ public final class OdpServiceClient {
             List<SearchCapabilityResult.Issue> issues) {
         SearchCapabilityResult capabilities = resolveSearchCapabilities(search.collectionId(), language);
         issues.addAll(capabilities.issues());
-        capabilities.catalog().validateRequest(search);
+        SearchCapabilityResolver.validate(capabilities, search);
         String selected = requireRepresentation(representation);
         String json =
                 requestOperation(OdpOperation.SEARCH_OFFERINGS, null, selected, null, language, OdpJson.write(search));
@@ -278,6 +292,10 @@ public final class OdpServiceClient {
     }
 
     public OfferingDetails getOfferingDetails(String id, String language) {
+        return ReadRetryPolicy.DEFAULT.execute(() -> offeringDetails(id, language));
+    }
+
+    private OfferingDetails offeringDetails(String id, String language) {
         OdpJsonNode raw =
                 OdpJson.parseTree(requestOperation(OdpOperation.GET_OFFERING, id, FULL, null, language, null));
         Offering offering = parseAgentOffering(raw.toString());
@@ -335,6 +353,10 @@ public final class OdpServiceClient {
     }
 
     public ResolvedAction resolveAction(String offeringId, String actionId, String language) {
+        return ReadRetryPolicy.DEFAULT.execute(() -> resolveDescriptor(offeringId, actionId, language));
+    }
+
+    private ResolvedAction resolveDescriptor(String offeringId, String actionId, String language) {
         OfferingDetails details = getOfferingDetails(offeringId, language);
         DiscoveredAction action = details.actions().stream()
                 .filter(candidate -> candidate.id().equals(actionId))
@@ -476,7 +498,39 @@ public final class OdpServiceClient {
         return OdpJson.parseOfferingSearchResponse(OdpJson.normalizeAgentResponse(json, "offering-page"));
     }
 
+    static HttpResponse<byte[]> sendRead(
+            OdpTransport transport, HttpRequest request, int maximumBytes, String context) {
+        try {
+            var response = transport.send(request, maximumBytes);
+            int status = response.statusCode();
+            if (status >= java.net.HttpURLConnection.HTTP_BAD_REQUEST
+                    && (response.headers().firstValueAsLong("Content-Length").orElse(-1)
+                                    > OdpRequestException.MAXIMUM_PROBLEM_BYTES
+                            || response.body().length > OdpRequestException.MAXIMUM_PROBLEM_BYTES)) {
+                throw OdpRequestException.oversized(status, response.headers());
+            }
+            return response;
+        } catch (IOException exception) {
+            throw new IllegalStateException(context + " failed", exception);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(context + " was interrupted", exception);
+        }
+    }
+
     private static String request(
+            OdpTransport transport,
+            URI target,
+            String method,
+            String body,
+            String language,
+            int maximumBytes,
+            int maximumDepth) {
+        return ReadRetryPolicy.DEFAULT.execute(
+                () -> requestRead(transport, target, method, body, language, maximumBytes, maximumDepth));
+    }
+
+    private static String requestRead(
             OdpTransport transport,
             URI target,
             String method,
@@ -488,7 +542,6 @@ public final class OdpServiceClient {
         String currentMethod = method;
         String currentBody = body;
         boolean hasBody = body != null;
-        ReadRetry retry = new ReadRetry();
         for (int redirects = 0; redirects <= MAXIMUM_REDIRECTS; redirects++) {
             HttpRequest.Builder builder = HttpRequest.newBuilder(current)
                     .timeout(Duration.ofSeconds(30))
@@ -502,15 +555,8 @@ public final class OdpServiceClient {
                 builder.header("Content-Type", MEDIA_TYPE)
                         .method(currentMethod, HttpRequest.BodyPublishers.ofString(currentBody));
             }
-            HttpResponse<byte[]> response;
-            try {
-                response = retry.send(transport, builder.build(), maximumBytes);
-            } catch (IOException exception) {
-                throw new IllegalStateException("ODP request failed", exception);
-            } catch (InterruptedException exception) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("ODP request was interrupted", exception);
-            }
+            HttpResponse<byte[]> response = ReadRetryPolicy.DEFAULT.execute(
+                    builder.build(), request -> sendRead(transport, request, maximumBytes, "ODP request"));
             int status = response.statusCode();
             if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
                 if (redirects == MAXIMUM_REDIRECTS) {

@@ -8,6 +8,10 @@ Mixed search includes native ODP Services and imported OpenAPI Services. For a r
 Collections and Offerings with [`odp-agent`](../odp-agent/README.md). The Directory module does
 not fetch or execute OpenAPI documents.
 
+Directory reads retry HTTP 429 and 503 up to three times within a shared 30-second window,
+including redirects. Use [ReadRetryPolicy](../odp-agent/README.md#read-retries)
+to disable retries or apply a shorter deadline to a synchronous discovery operation.
+
 ## Install
 
 Follow the canonical [installation guide](../README.md#installation), selecting `odp-directory`

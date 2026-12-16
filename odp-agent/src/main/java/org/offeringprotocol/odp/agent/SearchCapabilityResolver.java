@@ -14,8 +14,10 @@ import org.offeringprotocol.odp.core.OdpUris;
 import org.offeringprotocol.odp.core.SearchCapabilities.FilterDefinition;
 import org.offeringprotocol.odp.core.SearchCapabilities.SortDefinition;
 import org.offeringprotocol.odp.core.SearchCatalog;
+import org.offeringprotocol.odp.core.SearchRequests;
 
 final class SearchCapabilityResolver {
+    static final String CAPABILITIES_KIND = "capabilities";
     private static final String FILTERS_KIND = "filters";
     private static final String SORTS_KIND = "sorts";
     private static final int MAXIMUM_PAGES = 16;
@@ -54,12 +56,54 @@ final class SearchCapabilityResolver {
         return new SearchCapabilityResult(new SearchCatalog(resolvedFilters, resolvedSorts), issues);
     }
 
+    static void validate(SearchCapabilityResult result, SearchRequests.Offerings search) {
+        if (result.issues().isEmpty()) {
+            result.catalog().validateRequest(search);
+            return;
+        }
+        var filters = known(search.filters(), filter -> !unresolved(result, FILTERS_KIND, filter.id()));
+        var refinements = known(search.refinements(), id -> !unresolved(result, FILTERS_KIND, id));
+        String sort = search.sort() != null && unresolved(result, SORTS_KIND, search.sort()) ? null : search.sort();
+        if (filters.isEmpty() && refinements.isEmpty() && sort == null) return;
+        // A filter-only request can lose all its filters in the validation projection.
+        // The schema still requires a query for checking the remaining selectors.
+        String query = filters.isEmpty() && search.query() == null ? "*" : search.query();
+        result.catalog()
+                .validateRequest(new SearchRequests.Offerings(
+                        search.odpVersion(),
+                        query,
+                        filters.isEmpty() ? null : filters,
+                        search.collectionId(),
+                        search.includeDescendants(),
+                        sort,
+                        refinements.isEmpty() ? null : refinements,
+                        search.limit()));
+    }
+
+    private static <T> List<T> known(List<T> requested, java.util.function.Predicate<T> check) {
+        return requested == null ? List.of() : requested.stream().filter(check).toList();
+    }
+
+    private static boolean unresolved(SearchCapabilityResult result, String kind, String id) {
+        if (FILTERS_KIND.equals(kind)
+                ? result.catalog().filters().containsKey(id)
+                : result.catalog().sorts().containsKey(id)) return false;
+        boolean incomplete = false;
+        for (var issue : result.issues()) {
+            if (CAPABILITIES_KIND.equals(issue.kind())) incomplete = true;
+            if (!kind.equals(issue.kind())) continue;
+            if (id.equals(issue.identifier())) return false;
+            if (issue.identifier() == null) incomplete = true;
+        }
+        return incomplete;
+    }
+
     private void addScope(String scope, OdpJsonNode capabilities, boolean supported) {
         if (capabilities == null) return;
         if (!supported || !capabilities.isObject() || capabilities.isEmpty()) {
             issue(
                     scope,
-                    "capabilities",
+                    CAPABILITIES_KIND,
                     null,
                     "Search capabilities require a valid advertisement and search-offerings");
             return;

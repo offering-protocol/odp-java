@@ -8,6 +8,7 @@ import com.sun.net.httpserver.HttpServer;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URLDecoder;
+import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -16,7 +17,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
-import org.offeringprotocol.odp.agent.OdpRequestException;
 import org.offeringprotocol.odp.agent.OdpServiceClient;
 import org.offeringprotocol.odp.core.AuthenticationRequirement;
 import org.offeringprotocol.odp.core.OdpJson;
@@ -35,6 +35,7 @@ class SearchIntegrationTest {
                 """);
         var catalog = new SearchCatalog(capabilities.filters().inline(), List.of());
         AtomicInteger searches = new AtomicInteger();
+        AtomicInteger posts = new AtomicInteger();
         var endpoints = new EnumMap<OdpOperation, OdpService.Endpoint>(StaticCatalog.create(List.of(), List.of()));
         endpoints.put(
                 OdpOperation.SEARCH_OFFERINGS,
@@ -53,6 +54,7 @@ class SearchIntegrationTest {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
             try {
+                if ("POST".equals(exchange.getRequestMethod())) posts.incrementAndGet();
                 Map<String, List<String>> query = new LinkedHashMap<>();
                 String raw = exchange.getRequestURI().getRawQuery();
                 if (raw != null)
@@ -79,9 +81,9 @@ class SearchIntegrationTest {
         });
         server.start();
         try {
-            var client = OdpServiceClient.create(
-                    URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
-                    OdpServiceClient.localDevelopmentTransport());
+            var origin = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            var transport = OdpServiceClient.localDevelopmentTransport();
+            var client = OdpServiceClient.create(origin, transport);
             var request = OdpJson.parseOfferingSearchRequest(
                     "{\"odp_version\":\"1.0\",\"query\":\"item\",\"refinements\":[\"size\"]}");
             var result = client.searchOfferingsDetails(request, "terse", "en");
@@ -90,10 +92,16 @@ class SearchIntegrationTest {
             assertEquals("integer", result.refinements().get(0).filter().type());
             var invalid = OdpJson.parseOfferingSearchRequest(
                     "{\"odp_version\":\"1.0\",\"filters\":[{\"id\":\"size\",\"operator\":\"eq\",\"value\":1.5}]}");
-            assertEquals(
-                    400,
-                    assertThrows(OdpRequestException.class, () -> client.searchOfferings(invalid, "terse", "en"))
-                            .status());
+            assertThrows(IllegalArgumentException.class, () -> client.searchOfferings(invalid, "terse", "en"));
+            assertEquals(1, posts.get());
+
+            var raw = HttpRequest.newBuilder(origin.resolve("/odp/offerings/search?representation=terse"))
+                    .header("Content-Type", "application/odp+json")
+                    .header("Accept", "application/odp+json, application/problem+json")
+                    .POST(HttpRequest.BodyPublishers.ofString(OdpJson.write(invalid)))
+                    .build();
+            assertEquals(400, transport.send(raw).statusCode());
+            assertEquals(2, posts.get());
             assertEquals(1, searches.get());
         } finally {
             server.stop(0);

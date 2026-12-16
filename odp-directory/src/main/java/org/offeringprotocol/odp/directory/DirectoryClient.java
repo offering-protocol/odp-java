@@ -133,6 +133,10 @@ public final class DirectoryClient {
     }
 
     private String send(URI uri, String method, String body) {
+        return ReadRetryPolicy.DEFAULT.execute(() -> sendRead(uri, method, body));
+    }
+
+    private String sendRead(URI uri, String method, String body) {
         URI current = uri;
         String currentMethod = method;
         String currentBody = body;
@@ -147,16 +151,7 @@ public final class DirectoryClient {
                 builder.header("Content-Type", JSON)
                         .method(currentMethod, HttpRequest.BodyPublishers.ofString(currentBody));
             }
-            HttpResponse<byte[]> response;
-            try {
-                response = httpClient.send(builder.build(), boundedBodyHandler());
-            } catch (IOException exception) {
-                rethrowSubscriberFailure(exception);
-                throw new IllegalStateException("Directory request failed", exception);
-            } catch (InterruptedException exception) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("Directory request was interrupted", exception);
-            }
+            HttpResponse<byte[]> response = ReadRetryPolicy.DEFAULT.execute(builder.build(), this::attempt);
             int status = response.statusCode();
             if (!isRedirect(status)) {
                 return consume(response);
@@ -175,7 +170,21 @@ public final class DirectoryClient {
         }
     }
 
-    private String consume(HttpResponse<byte[]> response) {
+    private HttpResponse<byte[]> attempt(HttpRequest request) {
+        try {
+            var response = httpClient.send(request, boundedBodyHandler());
+            requireSize(response);
+            return response;
+        } catch (IOException exception) {
+            rethrowSubscriberFailure(exception);
+            throw new IllegalStateException("Directory request failed", exception);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Directory request was interrupted", exception);
+        }
+    }
+
+    private static void requireSize(HttpResponse<byte[]> response) {
         boolean failure = response.statusCode() < 200 || response.statusCode() > 299;
         int limit = failure ? MAXIMUM_ERROR_BYTES : MAXIMUM_BYTES;
         // Retain checks for injected HttpClient implementations that do not apply the body handler.
@@ -185,6 +194,11 @@ public final class DirectoryClient {
                 throw oversizedFailure(response.statusCode(), response.headers());
             throw new OdpResponseLimitException(LIMIT_MESSAGE);
         }
+    }
+
+    private String consume(HttpResponse<byte[]> response) {
+        boolean failure = response.statusCode() < 200 || response.statusCode() > 299;
+        byte[] body = response.body();
         String text = new String(body, StandardCharsets.UTF_8);
         if (failure) {
             throw new DirectoryRequestException(

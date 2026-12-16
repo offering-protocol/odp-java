@@ -97,12 +97,32 @@ class DirectoryTransportTest {
         assertEquals("GET", transport.requests.get(2).method());
         assertEquals("", transport.bodies.get(2));
         transport.add(429, "rate limited", Map.of("Retry-After", List.of("5")));
-        var error = assertThrows(DirectoryRequestException.class, () -> directory.search(request));
+        var error = assertThrows(
+                DirectoryRequestException.class,
+                () -> new ReadRetryPolicy(0, Duration.ZERO, null).execute(() -> directory.search(request)));
         assertEquals(429, error.status());
         transport.add(200, "x".repeat(524_289), Map.of());
         assertThrows(IllegalStateException.class, () -> directory.search(request));
         transport.add(200, "{\"items\":[]}", Map.of("Content-Type", List.of("text/html")));
         assertThrows(IllegalStateException.class, () -> directory.search(request));
+    }
+
+    @Test
+    void sharesDirectoryRetryLimitAcrossRedirects() {
+        StubClient transport = new StubClient();
+        var client = DirectoryClient.create(DirectoryEnvironment.SANDBOX, transport);
+        transport.add(429, "", Map.of("Retry-After", List.of("0")));
+        transport.add(303, "", Map.of("Location", List.of("/redirected")));
+        transport.add(503, "", Map.of("Retry-After", List.of("0")));
+        var policy = new ReadRetryPolicy(1, Duration.ofSeconds(5), null);
+        var error = assertThrows(
+                DirectoryRequestException.class,
+                () -> policy.execute(() -> client.searchServices(new DirectoryModels.SearchRequest("we", null, 1))));
+        assertEquals(503, error.status());
+        assertEquals(
+                List.of("POST", "POST", "GET"),
+                transport.requests.stream().map(HttpRequest::method).toList());
+        assertEquals("/redirected", transport.requests.get(2).uri().getPath());
     }
 
     @Test

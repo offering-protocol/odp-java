@@ -172,6 +172,131 @@ class SearchCapabilityTest {
         assertThrows(IllegalArgumentException.class, () -> service.continueOfferings("/next", "terse", null));
     }
 
+    private static final String EMPTY_PAGE = "{\"odp_version\":\"1.0\",\"items\":[]}";
+    private static final String SORT = """
+        "sorts":{"inline":[{"id":"smallest","title":"Smallest","description":"Smallest","keys":[
+        {"filter_id":"size","direction":"ascending","missing":"last"}]}]}
+        """;
+
+    @Test
+    void directSearchValidatesConstraintsBeforeDispatch() {
+        List<String> calls = new ArrayList<>();
+        var service = client(inline("size").replace("]}}", "]}," + SORT + "}"), request -> {
+            calls.add(request.method());
+            return Responses.ok(request, EMPTY_PAGE);
+        });
+        for (String constraint : List.of(
+                "\"filters\":[{\"id\":\"size\",\"operator\":\"eq\",\"value\":2}]",
+                "\"filters\":[{\"id\":\"size\",\"operator\":\"in\",\"value\":[\"s\"]}]",
+                "\"filters\":[{\"id\":\"missing\",\"operator\":\"eq\",\"value\":true}]",
+                "\"sort\":\"missing\"",
+                "\"refinements\":[\"size\"]",
+                "\"refinements\":[\"missing\"]")) {
+            var search = search(constraint);
+            assertThrows(IllegalArgumentException.class, () -> service.searchOfferings(search, null, null), constraint);
+        }
+        assertEquals(List.of(), calls);
+        service.searchOfferings(
+                search("\"filters\":[{\"id\":\"size\",\"operator\":\"eq\",\"value\":\"s\"}],\"sort\":\"smallest\""),
+                null,
+                null);
+        assertEquals(List.of("POST"), calls);
+    }
+
+    private static org.offeringprotocol.odp.core.SearchRequests.Offerings search(String fields) {
+        return OdpJson.parseOfferingSearchRequest("{\"odp_version\":\"1.0\",\"query\":\"plants\"," + fields + "}");
+    }
+
+    @Test
+    void unresolvedCollectionAllowsLocalSortButNeverQuarantinedSort() {
+        String document = Responses.SERVICE_DOCUMENT
+                .replace("{\"authentication\":\"not-required\",\"name\":\"get-collection\"},", "")
+                .replace(
+                        "\"http\":",
+                        "\"search_capabilities\":{\"filters\":{\"linked\":{\"href\":\"/filters\"}}," + SORT
+                                + "},\"http\":");
+        for (boolean details : List.of(false, true)) {
+            for (String sort : List.of("smallest", "local")) {
+                List<String> calls = new ArrayList<>();
+                var service = OdpServiceClient.create(URI.create(ORIGIN), request -> {
+                    calls.add(request.method());
+                    return switch (request.uri().getPath()) {
+                        case "/.well-known/odp" -> Responses.ok(request, document);
+                        case "/filters" -> Responses.of(request, 503, "", Map.of("Retry-After", List.of("60")));
+                        default -> Responses.ok(request, EMPTY_PAGE);
+                    };
+                });
+                var input =
+                        search("\"collection_id\":\"plants\",\"include_descendants\":true,\"sort\":\"" + sort + "\"");
+                Runnable dispatch = () -> {
+                    if (details) service.searchOfferingsDetails(input, null, null);
+                    else service.searchOfferings(input, null, null);
+                };
+                if (sort.equals("smallest")) {
+                    assertThrows(IllegalArgumentException.class, dispatch::run);
+                    assertEquals(List.of("GET", "GET"), calls);
+                } else {
+                    dispatch.run();
+                    assertEquals(List.of("GET", "GET", "POST"), calls);
+                }
+            }
+        }
+    }
+
+    @Test
+    void failedSortSourceDoesNotHideFilterContradictions() {
+        List<String> calls = new ArrayList<>();
+        var service =
+                client(inline("size").replace("]}}", "]},\"sorts\":{\"linked\":{\"href\":\"/sorts\"}}}"), request -> {
+                    calls.add(request.method());
+                    return request.method().equals("GET")
+                            ? Responses.of(request, 404, "", Map.of())
+                            : Responses.ok(request, EMPTY_PAGE);
+                });
+        var invalid = search("\"sort\":\"local\",\"filters\":[{\"id\":\"size\",\"operator\":\"eq\",\"value\":3}]");
+        assertThrows(IllegalArgumentException.class, () -> service.searchOfferingsDetails(invalid, null, null));
+        service.searchOfferingsDetails(search("\"sort\":\"local\""), null, null);
+        assertEquals(List.of("GET", "GET", "POST"), calls);
+    }
+
+    @Test
+    void partialFiltersLeaveCompleteSortChecksIntact() {
+        List<String> calls = new ArrayList<>();
+        var service = client("{\"filters\":{\"linked\":{\"href\":\"/filters\"}}}", request -> {
+            calls.add(request.method());
+            return request.method().equals("GET")
+                    ? Responses.of(request, 404, "", Map.of())
+                    : Responses.ok(request, EMPTY_PAGE);
+        });
+        String filters = """
+            {"odp_version":"1.0","filters":[{"id":"size","operator":"eq","value":3}],"refinements":["size"]
+            """;
+        var incompatible = OdpJson.parseOfferingSearchRequest(filters + ",\"sort\":\"missing\"}");
+        assertThrows(IllegalArgumentException.class, () -> service.searchOfferings(incompatible, null, null));
+        service.searchOfferings(OdpJson.parseOfferingSearchRequest(filters + "}"), null, null);
+        assertEquals(List.of("GET", "GET", "POST"), calls);
+    }
+
+    @Test
+    void comparesTypedValuesBeforeDispatch() {
+        var calls = new AtomicInteger();
+        for (String type : List.of("decimal", "date-time")) {
+            var service = client(
+                    inline("value").replace("\"string\"", "\"" + type + "\"").replace("[\"eq\"]", "[\"in\"]"),
+                    request -> {
+                        calls.incrementAndGet();
+                        return Responses.ok(request, EMPTY_PAGE);
+                    });
+            String equivalent = type.equals("decimal")
+                    ? "[\"1.0\",\"1.00\"]"
+                    : "[\"2026-01-01T00:00:00Z\",\"2026-01-01T01:00:00+01:00\"]";
+            String prefix = "\"filters\":[{\"id\":\"value\",\"operator\":\"in\",\"value\":";
+            var input = search(prefix + equivalent + "}]");
+            assertThrows(IllegalArgumentException.class, () -> service.searchOfferings(input, null, null));
+            assertEquals(0, calls.get());
+        }
+    }
+
     private static final String ORIGIN = "https://plants.example";
 
     private static String filter(String id) {

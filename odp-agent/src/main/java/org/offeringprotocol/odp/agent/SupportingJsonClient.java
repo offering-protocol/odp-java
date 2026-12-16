@@ -1,6 +1,5 @@
 package org.offeringprotocol.odp.agent;
 
-import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -11,6 +10,7 @@ import org.offeringprotocol.odp.core.OdpJson;
 import org.offeringprotocol.odp.core.OdpJsonNode;
 import org.offeringprotocol.odp.core.OdpMediaType;
 import org.offeringprotocol.odp.core.OdpResponseLimitException;
+import org.offeringprotocol.odp.directory.ReadRetryPolicy;
 
 final class SupportingJsonClient {
     private static final int MAXIMUM_REDIRECTS = 5;
@@ -21,16 +21,22 @@ final class SupportingJsonClient {
     }
 
     OdpJsonNode get(URI target, String accept, Set<String> mediaTypes, int maximumBytes, int maximumDepth) {
+        return ReadRetryPolicy.DEFAULT.execute(() -> read(target, accept, mediaTypes, maximumBytes, maximumDepth));
+    }
+
+    private OdpJsonNode read(URI target, String accept, Set<String> mediaTypes, int maximumBytes, int maximumDepth) {
         requireHttps(target);
         URI current = target;
-        ReadRetry retry = new ReadRetry();
         for (int redirects = 0; redirects <= MAXIMUM_REDIRECTS; redirects++) {
             HttpRequest request = HttpRequest.newBuilder(current)
                     .timeout(Duration.ofSeconds(30))
                     .header("Accept", accept)
                     .GET()
                     .build();
-            HttpResponse<byte[]> response = send(request, maximumBytes, retry);
+            HttpResponse<byte[]> response = ReadRetryPolicy.DEFAULT.execute(
+                    request,
+                    bounded -> OdpServiceClient.sendRead(
+                            transport, bounded, maximumBytes, "ODP supporting resource request"));
             int status = response.statusCode();
             if (isRedirect(status)) {
                 if (redirects == MAXIMUM_REDIRECTS) {
@@ -74,17 +80,6 @@ final class SupportingJsonClient {
             }
         }
         throw new IllegalStateException("ODP supporting resource produced no response");
-    }
-
-    private HttpResponse<byte[]> send(HttpRequest request, int maximumBytes, ReadRetry retry) {
-        try {
-            return retry.send(transport, request, maximumBytes);
-        } catch (IOException exception) {
-            throw new IllegalStateException("ODP supporting resource request failed", exception);
-        } catch (InterruptedException exception) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("ODP supporting resource request was interrupted", exception);
-        }
     }
 
     private static OdpJsonNode parse(byte[] bytes) {
